@@ -140,6 +140,7 @@ struct UiState {
     bool tool_output_expanded = false;
     bool pasting = false;
     bool dirty = true;
+    bool interrupt_requested = false;
     bool quitting = false;
 };
 
@@ -1181,8 +1182,8 @@ StyledLine footerLine(const UiState& state, const bool turn_active, const Overla
         appendSpan(line, "  ", muted_foreground);
     }
     appendSpan(line, state.active_model + " " + state.active_effort + "  ·  ", muted_foreground);
-    std::string_view keys = turn_active ? "esc / ctrl + c interrupt   ctrl + q quit"
-                                        : "enter send   ctrl + j newline   ctrl + r reset   ctrl + d quit";
+    std::string_view keys = turn_active ? "enter steer   esc / ctrl + c interrupt   ctrl + q quit"
+                                        : "enter send   ctrl + j newline   ctrl + r reset   ctrl + c clear / quit";
     if (overlay == Overlay::CommandMenu) {
         keys = "↑ / ↓ select   tab complete   enter run";
     } else if (overlay == Overlay::Picker) {
@@ -1517,8 +1518,8 @@ void startWorker(UiState& state, microcodex::CodexApi& api, TurnFuture& turn, st
 void sendMessage(UiState& state, microcodex::CodexApi& api, TurnFuture& turn, std::string message);
 
 void startTurn(UiState& state, microcodex::CodexApi& api, TurnFuture& turn) {
-    if (turn.valid()) {
-        state.status = "A turn is already running";
+    if (state.compacting || state.interrupt_requested) {
+        state.status = "Wait for the current operation to finish";
         state.dirty = true;
         return;
     }
@@ -1546,14 +1547,20 @@ void sendMessage(UiState& state, microcodex::CodexApi& api, TurnFuture& turn, st
                         .edit = {},
                     });
 
-    startWorker(state, api, turn, std::move(message));
+    if (turn.valid()) {
+        api.steer(std::move(message));
+        state.dirty = true;
+    } else {
+        startWorker(state, api, turn, std::move(message));
+    }
 }
 
-void collectFinishedTurn(UiState& state, PendingEvents& pending, TurnFuture& turn) {
+void collectFinishedTurn(UiState& state, PendingEvents& pending, TurnFuture& turn, microcodex::CodexApi& api) {
     if (!turn.valid() || turn.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
         return;
     }
 
+    state.interrupt_requested = false;
     try {
         TurnResult result = turn.get();
         // All normal terminal events are emitted before sendUserMessage()
@@ -1580,6 +1587,14 @@ void collectFinishedTurn(UiState& state, PendingEvents& pending, TurnFuture& tur
     }
 
     state.compacting = false;
+    auto unsent = api.takeSteering();
+    if (!unsent.empty()) {
+        for (auto message = unsent.rbegin(); message != unsent.rend(); ++message) {
+            state.input.insert(0, *message + (state.input.empty() ? "" : "\n"));
+        }
+        state.input_cursor = state.input.size();
+        addMessage(state, EntryKind::Notice, "Unsent guidance returned to input");
+    }
     state.dirty = true;
     // A turn that failed or was interrupted cleared its questions above.
     if (!state.asked_questions.empty()) {
@@ -1938,6 +1953,7 @@ bool handleQuitOrJumpKey(UiState& state, const tb_event& event) {
 void interruptOrClearInput(UiState& state, microcodex::CodexApi& api, const TurnFuture& turn) {
     if (turn.valid()) {
         api.interrupt();
+        state.interrupt_requested = true;
         state.status = "Interrupting turn...";
     } else if (!state.input.empty() || !state.pending_pastes.empty()) {
         state.input.clear();
@@ -1951,6 +1967,11 @@ void interruptOrClearInput(UiState& state, microcodex::CodexApi& api, const Turn
 // Interrupting, quitting with Ctrl-D, resetting, and erasing to either end
 // of the input.
 bool handleControlKey(UiState& state, microcodex::CodexApi& api, const TurnFuture& turn, const tb_event& event) {
+    if (event.key == TB_KEY_CTRL_C && (state.interrupt_requested ||
+        (!turn.valid() && state.input.empty() && state.pending_pastes.empty()))) {
+        state.quitting = true;
+        return true;
+    }
     if (event.key == TB_KEY_CTRL_C || event.key == TB_KEY_ESC) {
         interruptOrClearInput(state, api, turn);
         return true;
@@ -2150,7 +2171,7 @@ std::expected<void, std::string> runInteractive(CodexApiConfig config, const Sla
     std::string terminal_error;
     while (!state.quitting) {
         applyPendingEvents(state, pending);
-        collectFinishedTurn(state, pending, turn);
+        collectFinishedTurn(state, pending, turn, api);
 
         if (state.dirty) {
             const int rendered = render(state, commands, turn.valid());

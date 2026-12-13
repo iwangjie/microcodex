@@ -1024,6 +1024,16 @@ std::expected<CodexApiResponse, std::string> CodexApi::sendUserMessage(const std
     return response;
 }
 
+void CodexApi::steer(std::string message) {
+    const std::lock_guard lock(turn_mutex_);
+    steering_.push_back(std::move(message));
+}
+
+std::vector<std::string> CodexApi::takeSteering() {
+    const std::lock_guard lock(turn_mutex_);
+    return std::exchange(steering_, {});
+}
+
 void CodexApi::interrupt() noexcept {
     const std::lock_guard lock(turn_mutex_);
     if (active_turn_stop_) {
@@ -1377,6 +1387,7 @@ std::expected<CodexApiResponse, std::string> CodexApi::requestWithToolExecution(
             return std::unexpected(std::string(interrupted_message));
         }
 
+        for (const auto& message : takeSteering()) input_items_.push_back(userMessageItem(message));
         auto response = request(stop_token, turn_id);
         if (!response) {
             if (!retried_context_limit && isContextLimitError(response.error())) {
@@ -1393,6 +1404,8 @@ std::expected<CodexApiResponse, std::string> CodexApi::requestWithToolExecution(
         complete_response.tool_calls.insert(complete_response.tool_calls.end(), response->tool_calls.begin(),
                                             response->tool_calls.end());
         if (response->tool_calls.empty()) {
+            const std::lock_guard lock(turn_mutex_);
+            if (!steering_.empty()) continue;
             return complete_response;
         }
 

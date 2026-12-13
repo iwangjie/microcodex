@@ -122,6 +122,8 @@ public:
     CodexApi& operator=(CodexApi&&) = delete;
 
     std::expected<CodexApiResponse, std::string> sendUserMessage(std::string_view message);
+    void steer(std::string message);
+    std::vector<std::string> takeSteering();
 
     // Creates or resumes durable conversation state. sendUserMessage() also
     // calls this lazily, while interactive clients call it before rendering.
@@ -235,6 +237,7 @@ private:
     std::size_t turn_number_ = 0;
 
     mutable std::mutex turn_mutex_;
+    std::vector<std::string> steering_;
     bool turn_running_ = false;
     bool shutdown_requested_ = false;
     std::optional<std::stop_source> active_turn_stop_;
