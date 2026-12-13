@@ -521,11 +521,9 @@ std::expected<void, std::string> applyEffortEnvironment(microcodex::CodexApiConf
     return {};
 }
 
-std::expected<void, std::string> applyModelContextLimits(microcodex::CodexApiConfig& config) {
-    auto models = microcodex::fetchModelContextLimits(config.endpoint, config.access_token, config.account_id);
+std::expected<void, std::string> applyModelContextLimits(
+    microcodex::CodexApiConfig& config, std::expected<std::vector<microcodex::ModelContextLimits>, std::string> models) {
     if (!models) return std::unexpected(models.error());
-    // Kept even when it does not list the starting model, so /model can
-    // still switch to a model it does list.
     config.models = std::move(*models);
     const microcodex::ModelContextLimits* model = microcodex::findModelContextLimits(config.models, config.model);
     if (model == nullptr) return std::unexpected("Models API did not return metadata for '" + config.model + "'");
@@ -586,31 +584,94 @@ std::expected<std::optional<std::filesystem::path>, std::string> prepareResume(A
     return std::optional<std::filesystem::path>{std::move(*path)};
 }
 
-// Build the agent configuration from the request, the saved credentials and
-// the environment. A missing model catalog only prints a warning.
+bool localGateway(std::string_view endpoint) {
+    constexpr std::string_view prefix = "http://127.0.0.1:";
+    constexpr std::string_view suffix = "/v1/responses";
+    if (!endpoint.starts_with(prefix) || !endpoint.ends_with(suffix)) return false;
+    endpoint.remove_prefix(prefix.size());
+    endpoint.remove_suffix(suffix.size());
+    auto port = microcodex::json::unsignedInteger<unsigned>(endpoint);
+    return port && *port > 0 && *port <= 65535;
+}
+
+std::expected<void, std::string> configureSubscription(microcodex::CodexApiConfig& config, std::string_view executable) {
+    auto credentials = microcodex::loadOAuthCredentials();
+    if (!credentials) return std::unexpected("Could not load saved credentials: " + credentials.error());
+    if (!*credentials) return std::unexpected("Not logged in. Run '" + std::string(executable) + " login' first.");
+    microcodex::applyOAuthCredentials(config, **credentials);
+    if (const char* endpoint = std::getenv("MICROCODEX_API_ENDPOINT"); endpoint && *endpoint) config.endpoint = endpoint;
+    auto limits = applyModelContextLimits(config, microcodex::fetchModelContextLimits(
+                                                     config.endpoint, config.access_token, config.account_id));
+    if (!limits) microcodex::io::err() << "Warning: " << limits.error() << ". Using built-in context limits.\n";
+    return {};
+}
+
+std::expected<void, std::string> configureProvider(microcodex::CodexApiConfig& config, const bool model_explicit,
+                                                   const std::string_view executable) {
+    const bool magpie = std::filesystem::path(executable).filename() == "microcodex-magpie";
+    const char* provider = std::getenv("MICROCODEX_PROVIDER");
+    if (!magpie && provider && std::string_view(provider) == "oauth") return configureSubscription(config, executable);
+    const char* key = magpie ? nullptr : std::getenv("OPENAI_API_KEY");
+    const char* base = magpie ? nullptr : std::getenv("OPENAI_BASE_URL");
+    if (key && (!*key || std::string_view(key).find_first_of("\r\n") != std::string_view::npos)) {
+        return std::unexpected("Invalid OPENAI_API_KEY");
+    }
+    if (base && *base) {
+        if (!key) return std::unexpected("OPENAI_BASE_URL requires OPENAI_API_KEY");
+        std::string url = base;
+        while (url.ends_with('/')) url.pop_back();
+        if (url.find_first_of("\r\n\t @?#") != std::string::npos ||
+            (!url.starts_with("https://") && !url.starts_with("http://127.0.0.1:") &&
+             !url.starts_with("http://localhost:"))) {
+            return std::unexpected("OPENAI_BASE_URL requires HTTPS or a loopback HTTP server");
+        }
+        config.endpoint = url + "/responses";
+        config.access_token = key;
+        return {};
+    }
+
+    const char* home = std::getenv("HOME");
+    const auto path = std::filesystem::path(home ? home : "") / ".config/microcodex/magpie.json";
+    std::error_code error;
+    if (magpie || (path.is_absolute() && std::filesystem::exists(path, error))) {
+        if (!path.is_absolute()) return std::unexpected("HOME must be an absolute path");
+        auto settings = microcodex::io::readAll(path.string());
+        constexpr auto disconnected = "Choose a model in Magpie > Agents > MicroCodex.";
+        if (!settings) return std::unexpected(disconnected);
+        auto model = microcodex::json::requiredJsonString(*settings, "model");
+        auto endpoint = microcodex::json::requiredJsonString(*settings, "endpoint");
+        auto token = microcodex::json::requiredJsonString(*settings, "apiKey");
+        if (!model || model->empty() || !endpoint || !localGateway(*endpoint) || !token || token->empty() ||
+            token->find_first_of("\r\n") != std::string::npos) return std::unexpected(disconnected);
+        if (!model_explicit) config.model = std::move(*model);
+        config.endpoint = std::move(*endpoint);
+        config.access_token = key ? std::string(key) : std::move(*token);
+        (void)applyModelContextLimits(config, microcodex::parseModelContextLimits(*settings));
+        return {};
+    }
+    if (error) return std::unexpected("Cannot inspect Magpie configuration");
+    if (key) {
+        config.endpoint = "http://127.0.0.1:3425/v1/responses";
+        config.access_token = key;
+        return {};
+    }
+    return std::unexpected("Choose a model in Magpie > Agents > MicroCodex or set OPENAI_API_KEY.");
+}
+
 std::expected<microcodex::CodexApiConfig, std::string> configureAgent(AgentRequest& request,
                                                                       std::optional<std::filesystem::path> resume_path,
-                                                                      const microcodex::OAuthCredentials& credentials) {
+                                                                      const std::string_view executable) {
     // Only the terminal UI has a user to answer ask_user_question.
     const bool interactive = !request.serve && !request.prompt;
     auto config = microcodex::makeCodingAgentConfig(std::move(request.model), interactive);
     config.reasoning_effort = std::move(request.reasoning_effort);
     config.resume_conversation = std::move(resume_path);
-    microcodex::applyOAuthCredentials(config, credentials);
     // Validate the effort before any network attempt so a bad value fails
     // with its own clear error instead of following a models-API warning.
     auto effort_config = applyEffortEnvironment(config, request.reasoning_effort_explicit);
     if (!effort_config) return std::unexpected(effort_config.error());
-    // Keep transport selection at the executable boundary so black-box tests
-    // can exercise the real CLI against a deterministic loopback server. The
-    // default remains the production Codex endpoint.
-    if (const char* endpoint = std::getenv("MICROCODEX_API_ENDPOINT"); endpoint != nullptr && *endpoint != '\0') {
-        config.endpoint = endpoint;
-    }
-    auto model_context = applyModelContextLimits(config);
-    if (!model_context) {
-        microcodex::io::err() << "Warning: " << model_context.error() << ". Using built-in context limits.\n";
-    }
+    auto provider = configureProvider(config, request.model_explicit, executable);
+    if (!provider) return std::unexpected(provider.error());
     auto configured = applyConversationEnvironment(config);
     if (!configured) return std::unexpected(configured.error());
     return config;
@@ -626,12 +687,7 @@ int runAgent(const std::span<char* const> arguments, const std::string_view exec
 
     auto resume_path = prepareResume(*request);
     if (!resume_path) return fail(resume_path.error());
-    auto credentials = microcodex::loadOAuthCredentials();
-    if (!credentials) return fail("Could not load saved credentials: " + credentials.error());
-    const std::optional<microcodex::OAuthCredentials>& saved_credentials = *credentials;
-    if (!saved_credentials) return fail("Not logged in. Run '" + std::string(executable) + " login' first.");
-
-    auto config = configureAgent(*request, std::move(*resume_path), *saved_credentials);
+    auto config = configureAgent(*request, std::move(*resume_path), executable);
     if (!config) return fail(config.error());
     if (request->serve) {
         return runServe(std::move(*config));

@@ -1,6 +1,8 @@
 #!/bin/sh
 
 set -u
+export MICROCODEX_PROVIDER=oauth
+unset OPENAI_API_KEY OPENAI_BASE_URL
 
 script_dir=$(CDPATH='' cd "$(dirname "$0")" && pwd) || exit 1
 ROOT_DIR=$(CDPATH='' cd "$script_dir/.." && pwd) || exit 1

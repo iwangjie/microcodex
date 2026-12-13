@@ -12,39 +12,31 @@ MicroCodex is written in C++23 and provides one-shot prompts, an interactive ter
 
 ### Installing and running MicroCodex
 
-Run the following on Mac or Linux to install MicroCodex:
+Build this fork from a checkout with submodules. The install commands replace both user-local executables. Back up any existing installation first.
 
 ```shell
-curl -fsSL https://github.com/paoloanzn/microcodex/releases/latest/download/install.sh | sh
+git submodule update --init --recursive
+make -j8
+make test
+python3 tests/providers.py build/microcodex
+mkdir -p ~/.local/bin
+install -m 755 build/microcodex ~/.local/bin/microcodex
+install -m 755 build/microcodex ~/.local/bin/microcodex-magpie
 ```
 
-Then simply run `microcodex login` to sign in, followed by `microcodex` to get started.
+If you already selected a model in Magpie → Agents → MicroCodex, run `microcodex`. To register the agent for the first time, run `magpie plugin add ./microcodex.agent.js` and select a model. Keep the plugin file in place.
 
-<details>
-<summary>You can also go to the <a href="https://github.com/paoloanzn/microcodex/releases/latest">latest GitHub Release</a> and download the appropriate binary for your platform.</summary>
+Press Enter during a turn to steer the next model request. Running tools finish first. Unconsumed messages return to the input when the turn ends.
 
-Each GitHub Release contains these executables:
+### API keys and local routing
 
-- macOS
-  - Apple Silicon/arm64: `microcodex-aarch64-apple-darwin.tar.gz`
-  - x86_64: `microcodex-x86_64-apple-darwin.tar.gz`
-- Linux
-  - x86_64: `microcodex-x86_64-unknown-linux-gnu.tar.gz`
-  - arm64: `microcodex-aarch64-unknown-linux-gnu.tar.gz`
+`microcodex` uses the local Magpie endpoint, model and context limits from `~/.config/microcodex/magpie.json`. Keep this file private. `OPENAI_API_KEY` overrides the gateway key. Without a plugin configuration, supply a gateway key through `OPENAI_API_KEY` and run `microcodex --model provider/model`. The default base URL is `http://127.0.0.1:3425/v1`.
 
-Each archive contains a single entry with the platform baked into the name (for example, `microcodex-aarch64-apple-darwin`), so you likely want to rename it to `microcodex` after extracting it.
-
-</details>
-
-The installer selects the native build for the current architecture.
-
-To install a specific release, set `MICROCODEX_RELEASE`:
-
-```shell
-curl -fsSL https://github.com/paoloanzn/microcodex/releases/latest/download/install.sh | MICROCODEX_RELEASE=v0.1.0 sh
-```
+To use a different Responses API service, set both `OPENAI_BASE_URL` and `OPENAI_API_KEY` and specify `--model`. The client appends `/responses` and uses the same service for context summaries. Set `MICROCODEX_COMPACT_AT_TOKENS` for models with a smaller context window. `microcodex-magpie` always uses the plugin settings and ignores these endpoint and key overrides.
 
 ### Using MicroCodex with your ChatGPT plan
+
+After login, use `MICROCODEX_PROVIDER=oauth microcodex` to select subscription credentials explicitly.
 
 Run `microcodex login` and open the displayed URL in your browser. On a remote or headless machine, run `microcodex login --device-auth` and enter the displayed one-time code at the verification URL. MicroCodex stores the resulting OAuth credentials under `$CODEX_HOME`, or `~/.codex` when `CODEX_HOME` is unset.
 
