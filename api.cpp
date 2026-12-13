@@ -159,6 +159,7 @@ struct StreamState {
     microcodex::CodexApiResponse response;
     std::vector<std::string> output_items;
     std::string fallback_text;
+    std::size_t message_start = 0;
     std::string line_buffer;
     std::string event_data;
     std::string turn_state;
@@ -239,7 +240,15 @@ std::expected<void, std::string> handleOutputItemDone(const std::string_view dat
     if (!item_type) {
         return std::unexpected(item_type.error());
     }
-    if (*item_type == "function_call") {
+    if (*item_type == "web_search_call" && state.events) {
+        state.events->emit({.type = microcodex::CodexEventType::ToolFinished,
+                            .turn_id = state.turn_id,
+                            .call_id = optionalStringMember(item_json, "id").value_or(""),
+                            .tool_name = "web_search",
+                            .text = nestedStringMember(item_json, {.outer = "action", .key = "query"}).value_or(""),
+                            .edit = {},
+                            .succeeded = optionalStringMember(item_json, "status") == "completed"});
+    } else if (*item_type == "function_call") {
         auto call_id = requiredJsonString(item_json, "call_id");
         auto name = requiredJsonString(item_json, "name");
         auto arguments = requiredJsonString(item_json, "arguments");
@@ -255,6 +264,13 @@ std::expected<void, std::string> handleOutputItemDone(const std::string_view dat
         const auto& message_value = *message;
         if (message_value) {
             state.fallback_text += message_value->text;
+            const auto streamed = std::string_view(state.response.text).substr(state.message_start);
+            if (!streamed.empty() && message_value->text.starts_with(streamed)) {
+                const auto suffix = std::string_view(message_value->text).substr(streamed.size());
+                state.response.text += suffix;
+                emitTextDelta(state, suffix);
+            }
+            state.message_start = state.response.text.size();
         }
     }
     return {};
@@ -326,6 +342,14 @@ std::expected<void, std::string> handleEvent(const std::string_view data, Stream
     }
 
     if (*type == "response.output_text.delta") return handleOutputTextDelta(data, state);
+    if (*type == "response.web_search_call.in_progress" && state.events) {
+        state.events->emit({.type = microcodex::CodexEventType::ToolStarted,
+                            .turn_id = state.turn_id,
+                            .call_id = optionalStringMember(data, "item_id").value_or(""),
+                            .tool_name = "web_search",
+                            .text = {},
+                            .edit = {}});
+    }
     if (*type == "response.output_item.done") return handleOutputItemDone(data, state);
     if (*type == "response.completed") return handleResponseCompleted(data, state);
     if (*type == "response.failed") return std::unexpected(responseFailedMessage(data));
@@ -1202,6 +1226,12 @@ std::expected<std::string, std::string> CodexApi::buildRequestBody(const std::sp
     body += R"(],"tools":[)";
     if (include_tools) {
         appendToolDefinitions(body, config_.tools);
+        const auto model = std::string_view(config_.model).substr(config_.model.rfind('/') + 1);
+        if (config_.web_search.value_or(model.starts_with("gpt-6") || model.starts_with("gpt-5") ||
+                                        model == "gpt-4o" || model == "gpt-4.1")) {
+            if (!config_.tools.empty()) body += ',';
+            body += R"({"type":"web_search"})";
+        }
     }
     body += ']';
 

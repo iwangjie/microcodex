@@ -36,6 +36,7 @@ struct CodexApiConfig {
     std::string access_token;
     std::string account_id;
     std::string model;
+    std::optional<bool> web_search;
     std::string instructions;
     // The global AGENTS.md text. When set, every sampling request starts its
     // input with it as a user message. It is never added to the history or

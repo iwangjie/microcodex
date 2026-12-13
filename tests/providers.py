@@ -19,6 +19,16 @@ class Responses(BaseHTTPRequestHandler):
              'content': [{'type': 'output_text', 'text': text}]}},
             {'type': 'response.completed', 'response': {'usage': {'input_tokens': 100}}},
         ]
+        if {'type': 'web_search'} in body['tools']:
+            citation = dict(type='url_citation', url='https://example.org/source')
+            events[1]['item']['content'][0]['annotations'] = [citation, citation, dict(type='url_citation', url='file:///tmp')]
+            if len(self.server.calls) > 1:
+                events.pop(0)
+            events[:0] = [
+                dict(type='response.web_search_call.in_progress', item_id='ws_1'),
+                dict(type='response.output_item.done', item=dict(type='web_search_call', id='ws_1',
+                     status='completed', action=dict(type='search', query='example'))),
+            ]
         data = ''.join('data: ' + json.dumps(event) + '\n\n' for event in events).encode()
         self.send_response(200)
         self.send_header('Content-Type', 'text/event-stream')
@@ -45,6 +55,28 @@ def check(binary, mode):
             def run(*args):
                 return subprocess.check_output([binary, *args], env=env, cwd=home, timeout=10, text=True).strip()
 
+            if mode == 'search':
+                env.update(OPENAI_BASE_URL=base, MICROCODEX_COMPACT_AT_TOKENS='10000')
+                expected = 'done\nhttps://example.org/source'
+                result = subprocess.run([binary, '--model', 'oaisb/gpt-6.3-astra', 'seed'], env=env, cwd=home,
+                                        timeout=10, capture_output=True, text=True, check=True)
+                assert result.stdout.strip() == expected, result.stdout
+                assert '[tool web_search completed] example' in result.stderr, result.stderr
+                session = next((Path(home) / 'conversations').glob('*.jsonl')).stem
+                assert run('show', session).count('https://example.org/source') == 1
+                assert run('resume', session, 'continue') == expected
+                assert len(server.calls) == 2
+                replay = server.calls[1][2]['input']
+                assert any(item['type'] == 'web_search_call' for item in replay)
+                assert not any(item['type'] == 'function_call_output' for item in replay)
+                assert any(tool['type'] == 'function' for tool in server.calls[0][2]['tools'])
+                env['MICROCODEX_WEB_SEARCH'] = '0'
+                assert run('--model', 'gpt-5', 'disabled') == 'done'
+                env['MICROCODEX_WEB_SEARCH'] = '1'
+                assert run('--model', 'custom/model', 'enabled') == expected
+                print('native search, citations and replay passed')
+                return
+
             args = ['--model', 'custom/model'] if mode == 'custom' else []
             assert run(*args, 'seed') == 'done'
             session = next((Path(home) / 'conversations').glob('*.jsonl')).stem
@@ -63,5 +95,5 @@ def check(binary, mode):
             server.shutdown()
 
 
-for provider in ['plugin', 'key', 'custom']:
+for provider in ['plugin', 'key', 'custom', 'search']:
     check(Path(sys.argv[1]).absolute(), provider)

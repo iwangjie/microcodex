@@ -672,6 +672,11 @@ std::expected<microcodex::CodexApiConfig, std::string> configureAgent(AgentReque
     if (!effort_config) return std::unexpected(effort_config.error());
     auto provider = configureProvider(config, request.model_explicit, executable);
     if (!provider) return std::unexpected(provider.error());
+    if (const char* search = std::getenv("MICROCODEX_WEB_SEARCH"); search && *search) {
+        const std::string_view value(search);
+        if (value != "0" && value != "1") return std::unexpected("MICROCODEX_WEB_SEARCH must be 0 or 1");
+        config.web_search = value == "1";
+    }
     auto configured = applyConversationEnvironment(config);
     if (!configured) return std::unexpected(configured.error());
     return config;

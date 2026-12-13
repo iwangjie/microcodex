@@ -28,6 +28,8 @@ If you already selected a model in Magpie → Agents → MicroCodex, run `microc
 
 Press Enter during a turn to steer the next model request. Running tools finish first. Unconsumed messages return to the input when the turn ends.
 
+GPT-5 and GPT-6 families, `gpt-4o` and `gpt-4.1` offer the Responses API `web_search` tool by default. The model decides when to search. Searches run on the provider, may incur charges and require gateway support. Set `MICROCODEX_WEB_SEARCH=0` to disable search or `MICROCODEX_WEB_SEARCH=1` to enable it for another model. Context summaries never use tools.
+
 ### API keys and local routing
 
 `microcodex` uses the local Magpie endpoint, model and context limits from `~/.config/microcodex/magpie.json`. Keep this file private. `OPENAI_API_KEY` overrides the gateway key. Without a plugin configuration, supply a gateway key through `OPENAI_API_KEY` and run `microcodex --model provider/model`. The default base URL is `http://127.0.0.1:3425/v1`.
