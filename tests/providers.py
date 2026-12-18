@@ -44,6 +44,9 @@ def check(binary, mode):
         env = dict(HOME=home, CODEX_HOME=home, PATH=os.environ['PATH'], MICROCODEX_RETAINED_CONTEXT_TOKENS='1')
         config = Path(home) / '.config/microcodex/magpie.json'
         config.parent.mkdir(parents=True)
+        settings = Path(home) / '.config/magpie/settings.json'
+        settings.parent.mkdir()
+        settings.write_text(json.dumps(dict(agentEfforts=dict(microcodex='low'))))
         config.write_text(json.dumps(dict(model='local/model', endpoint=base + '/responses', apiKey='plugin',
                                           models=[dict(slug='local/model', context_window=32)])))
         if mode != 'plugin':
@@ -79,6 +82,8 @@ def check(binary, mode):
 
             args = ['--model', 'custom/model'] if mode == 'custom' else []
             assert run(*args, 'seed') == 'done'
+            effort = server.calls[0][2]['reasoning']['effort']
+            assert effort == ('medium' if mode == 'custom' else 'low'), effort
             session = next((Path(home) / 'conversations').glob('*.jsonl')).stem
             assert run('resume', session, 'continue') == 'done'
             assert len(server.calls) == 3
@@ -90,6 +95,15 @@ def check(binary, mode):
             assert not server.calls[1][2]['tools']
             assert 'summary-marker' in json.dumps(server.calls[2][2]['input'])
             assert 'seed' in run('show', session)
+            if mode == 'plugin':
+                settings.write_text(json.dumps(dict(agentEfforts=dict(microcodex='high'))))
+                assert run('new') == 'done'
+                assert server.calls[-1][2]['reasoning']['effort'] == 'high'
+                env['MICROCODEX_EFFORT'] = 'medium'
+                assert run('override') == 'done'
+                assert server.calls[-1][2]['reasoning']['effort'] == 'medium'
+                assert run('--effort', 'low', 'explicit') == 'done'
+                assert server.calls[-1][2]['reasoning']['effort'] == 'low'
             print(mode, 'compaction passed')
         finally:
             server.shutdown()

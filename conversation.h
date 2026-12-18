@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <expected>
 #include <filesystem>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -57,6 +58,7 @@ struct CompactionCheckpoint {
 
 std::expected<std::filesystem::path, std::string> conversationDirectory();
 std::expected<ConversationMetadata, std::string> readConversationMetadata(const std::filesystem::path& path);
+std::optional<std::string> conversationPreview(const std::filesystem::path& path);
 std::expected<std::vector<ConversationSummary>, std::string> listConversations(const std::filesystem::path& directory);
 
 // ConversationFile is the sole durable representation of a conversation.

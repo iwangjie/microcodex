@@ -122,12 +122,13 @@ public:
     CodexApi(CodexApi&&) = delete;
     CodexApi& operator=(CodexApi&&) = delete;
 
-    std::expected<CodexApiResponse, std::string> sendUserMessage(std::string_view message);
-    void steer(std::string message);
-    std::vector<std::string> takeSteering();
+    std::expected<CodexApiResponse, std::string> sendUserMessage(std::string_view message,
+                                                               const std::vector<ImageAttachment>& images = {});
+    void steer(UserInput message);
+    std::size_t pendingSteering() const;
+    std::vector<UserInput> takeSteering();
 
-    // Creates or resumes durable conversation state. sendUserMessage() also
-    // calls this lazily, while interactive clients call it before rendering.
+    // New conversations stay in memory until the first saved turn.
     std::expected<void, std::string> initializeConversation();
 
     std::expected<std::vector<SavedTurn>, std::string> readHistoryBefore(std::size_t cursor,
@@ -166,8 +167,7 @@ public:
 
     [[nodiscard]] bool turnInProgress() const noexcept;
 
-    // The ID that resumes this conversation, or nothing until
-    // initializeConversation() has saved it.
+    [[nodiscard]] std::string sessionId() const;
     [[nodiscard]] std::optional<std::string> conversationId() const;
 
     // The model and reasoning effort of the next request. Unlike status(),
@@ -189,6 +189,7 @@ private:
     };
 
     std::expected<std::stop_token, std::string> beginOperation();
+    std::expected<void, std::string> saveTurn(std::string_view id, std::size_t start);
     void installResumed(ResumedConversation resumed, ConversationFile file);
     std::expected<CodexApiResponse, std::string> requestWithToolExecution(std::stop_token stop_token,
                                                                           std::string_view turn_id,
@@ -238,7 +239,7 @@ private:
     std::size_t turn_number_ = 0;
 
     mutable std::mutex turn_mutex_;
-    std::vector<std::string> steering_;
+    std::vector<UserInput> steering_;
     bool turn_running_ = false;
     bool shutdown_requested_ = false;
     std::optional<std::stop_source> active_turn_stop_;

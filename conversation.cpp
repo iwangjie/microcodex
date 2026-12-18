@@ -357,6 +357,29 @@ std::expected<ConversationMetadata, std::string> readConversationMetadata(const 
     return parseMetadata(first_line);
 }
 
+std::optional<std::string> conversationPreview(const std::filesystem::path& path) {
+    io::LineReader input(path.string());
+    std::string line;
+    std::optional<std::string> preview;
+    while (input.getline(line)) {
+        if (line.starts_with(R"({"type":"turn",)") && preview) continue;
+        auto type = json::requiredJsonString(line, "type");
+        if (!type) continue;
+        if (*type == "rewind" && unsignedMember(line, "to_turn") == 0) preview.reset();
+        if (*type != "turn" || preview) continue;
+        auto turn = parseTurn(line);
+        if (!turn) continue;
+        for (const auto& item : turn->items) {
+            auto message = responseMessage(item);
+            if (!message || !*message || (**message).role != "user") continue;
+            const auto& text = (**message).text;
+            preview = text.substr(0, text.find_first_of("\r\n"));
+            break;
+        }
+    }
+    return preview;
+}
+
 // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): private constructor; every call site is in this file.
 ConversationFile::ConversationFile(std::filesystem::path path, const int descriptor, const std::uint64_t file_size)
     : path_(std::move(path)), descriptor_(descriptor), file_size_(file_size) {}

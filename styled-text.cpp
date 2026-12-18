@@ -48,14 +48,15 @@ int textWidth(const std::string_view text) {
     return width;
 }
 
-void appendSpan(StyledLine& line, const std::string_view text, const uintattr_t foreground) {
+void appendSpan(StyledLine& line, const std::string_view text, const uintattr_t foreground,
+                const std::shared_ptr<const std::string>& link) {
     if (text.empty()) {
         return;
     }
-    if (!line.spans.empty() && line.spans.back().foreground == foreground) {
+    if (!line.spans.empty() && line.spans.back().foreground == foreground && line.spans.back().link == link) {
         line.spans.back().text.append(text);
     } else {
-        line.spans.push_back({std::string(text), foreground});
+        line.spans.push_back({std::string(text), foreground, link});
     }
 }
 
@@ -67,7 +68,7 @@ StyledLine lineWithPrefix(const std::initializer_list<StyledSpan> prefix, const 
         .fill_background = fill_background,
     };
     for (const StyledSpan& span : prefix) {
-        appendSpan(line, span.text, span.foreground);
+        appendSpan(line, span.text, span.foreground, span.link);
     }
     return line;
 }
@@ -87,7 +88,8 @@ public:
         startLine(first_line);
     }
 
-    void appendText(std::string_view text, const uintattr_t foreground) {
+    void appendText(std::string_view text, const uintattr_t foreground, std::shared_ptr<const std::string> link = {}) {
+        link_ = std::move(link);
         while (!text.empty()) {
             auto [codepoint, length] = decodeCodepoint(text, 0);
             appendCodepoint(codepoint, foreground);
@@ -104,7 +106,8 @@ private:
         for (const StyledSpan& span : prefix.spans) {
             column_ += textWidth(span.text);
         }
-        content_start_ = column_;
+        result_.back().prefix_width = content_start_ = column_;
+        result_.back().soft_wrap = result_.size() > 1;
     }
 
     void appendTab(const uintattr_t foreground) {
@@ -113,7 +116,7 @@ private:
             if (column_ >= width_ && column_ > content_start_) {
                 startLine(continuation_template_);
             }
-            appendSpan(result_.back(), " ", foreground);
+            appendSpan(result_.back(), " ", foreground, link_);
             ++column_;
         }
     }
@@ -124,6 +127,7 @@ private:
         }
         if (codepoint == '\n') {
             startLine(continuation_template_);
+            result_.back().soft_wrap = false;
             return;
         }
         if (codepoint == '\t') {
@@ -143,12 +147,13 @@ private:
         std::array<char, 7> utf8{};
         const int encoded = tb_utf8_unicode_to_char(utf8.data(), codepoint);
         if (encoded > 0) {
-            appendSpan(result_.back(), std::string_view(utf8.data(), static_cast<std::size_t>(encoded)), foreground);
+            appendSpan(result_.back(), std::string_view(utf8.data(), static_cast<std::size_t>(encoded)), foreground, link_);
         }
         column_ += std::max(0, codepoint_width);
     }
 
     int width_;
+    std::shared_ptr<const std::string> link_;
     const StyledLine& continuation_template_;
     std::vector<StyledLine> result_;
     int column_ = 0;
@@ -161,7 +166,7 @@ std::vector<StyledLine> wrapStyledSpans(const std::span<const StyledSpan> spans,
                                         const StyledLine& first_template, const StyledLine& continuation_template) {
     SpanWrapper wrapper(first_template, requested_width, continuation_template);
     for (const StyledSpan& span : spans) {
-        wrapper.appendText(span.text, span.foreground);
+        wrapper.appendText(span.text, span.foreground, span.link);
     }
     return std::move(wrapper).finish();
 }

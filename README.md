@@ -28,7 +28,17 @@ If you already selected a model in Magpie → Agents → MicroCodex, run `microc
 
 Press Enter during a turn to steer the next model request. Running tools finish first. Unconsumed messages return to the input when the turn ends.
 
+When idle, type `/resume` to browse saved conversations. Use ↑ and ↓ to select, Enter to resume, or Esc to cancel. `/resume ID` opens a conversation directly. Both restore its working directory and saved model unless `--model` overrides the model.
+
 GPT-5 and GPT-6 families, `gpt-4o` and `gpt-4.1` offer the Responses API `web_search` tool by default. The model decides when to search. Searches run on the provider, may incur charges and require gateway support. Set `MICROCODEX_WEB_SEARCH=0` to disable search or `MICROCODEX_WEB_SEARCH=1` to enable it for another model. Context summaries never use tools.
+
+### Rex
+
+Launch `mc` inside Rex to see turn status, pending guidance and a short title from the latest prompt. Background alerts follow Rex's Activity notification preferences. Set `MICROCODEX_NO_ANIMATION=1` to skip the startup sweep.
+
+To enable shortcuts and automatic resume, put `mc` on PATH as a symlink to `microcodex`, copy `rex.lua` to `~/.config/rex/microcodex.lua` and add `dofile(os.getenv("HOME") .. "/.config/rex/microcodex.lua")` to `~/.config/rex/init.lua`. Run `rex config check` and `rex config reload`. Press Ctrl+B, then M for a new tab, G for the next MicroCodex pane, or U to choose a saved conversation with `fzf`. Rex can restore saved conversations under your home directory. Running commands and unsent drafts are not restored.
+
+Click a Markdown link to open a website or a supported local document or media file. Drag files into the terminal to insert paths. With a single PNG, JPEG or WebP path in the composer, press Ctrl+G to attach it. Ctrl+V attaches a clipboard image on macOS. Images up to 3 MiB each are sent with the next message and stored in local history. Use a model that accepts images.
 
 ### API keys and local routing
 

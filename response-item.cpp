@@ -68,9 +68,13 @@ std::expected<std::string, std::string> messageText(const std::string_view item)
 
 }  // namespace
 
-std::string userMessageItem(const std::string_view message) {
+std::string userMessageItem(const std::string_view message, const std::vector<ImageAttachment>& images) {
     std::string item = R"({"type":"message","role":"user","content":[{"type":"input_text","text":)";
     json::appendJsonString(item, message);
+    for (const auto& image : images) {
+        item += R"(},{"type":"input_image","image_url":)";
+        json::appendJsonString(item, image.url);
+    }
     item += "}]}";
     return item;
 }

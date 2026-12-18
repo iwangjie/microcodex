@@ -45,7 +45,7 @@
 
 namespace {
 
-constexpr std::string_view default_model = "gpt-6.2-sol";
+constexpr std::string_view default_model = "gpt-6.3-astra";
 constexpr std::string_view default_reasoning_effort = "medium";
 
 std::string effortValueList() {
@@ -81,8 +81,7 @@ int fail(const std::string_view message) {
 struct AgentRequest {
     std::string model{default_model};
     bool model_explicit = false;
-    std::string reasoning_effort{default_reasoning_effort};
-    bool reasoning_effort_explicit = false;
+    std::string reasoning_effort;
     bool serve = false;
     std::optional<std::string> resume_id;
     std::optional<std::string> prompt;
@@ -117,7 +116,6 @@ std::expected<void, std::string> parseAgentOptions(const std::span<char* const> 
             if (!valid) return std::unexpected(valid.error());
             request.reasoning_effort = arguments[argument];
             ++argument;
-            request.reasoning_effort_explicit = true;
         } else {
             break;
         }
@@ -429,7 +427,7 @@ int runServe(microcodex::CodexApiConfig config) {
         return 1;
     }
     std::string conversation = R"({"event":"conversation","id":)";
-    microcodex::json::appendString(conversation, agent.conversationId().value_or(""));
+    microcodex::json::appendString(conversation, agent.sessionId());
     microcodex::io::out() << conversation << "}\n" << microcodex::io::flush;
 
     // A turn's result needs no reply: its last event already reports it.
@@ -509,10 +507,9 @@ std::expected<void, std::string> applyConversationEnvironment(microcodex::CodexA
     return applyToolTimeoutEnvironment(config);
 }
 
-std::expected<void, std::string> applyEffortEnvironment(microcodex::CodexApiConfig& config,
-                                                        const bool effort_explicit) {
+std::expected<void, std::string> applyEffortEnvironment(microcodex::CodexApiConfig& config) {
     // An explicit --effort flag wins over the environment.
-    if (effort_explicit) return {};
+    if (!config.reasoning_effort.empty()) return {};
     const char* value = std::getenv("MICROCODEX_EFFORT");
     if (value == nullptr) return {};
     auto valid = microcodex::validateReasoningEffort(value, "MICROCODEX_EFFORT");
@@ -644,6 +641,17 @@ std::expected<void, std::string> configureProvider(microcodex::CodexApiConfig& c
         if (!model || model->empty() || !endpoint || !localGateway(*endpoint) || !token || token->empty() ||
             token->find_first_of("\r\n") != std::string::npos) return std::unexpected(disconnected);
         if (!model_explicit) config.model = std::move(*model);
+        if (config.reasoning_effort.empty()) {
+            auto preferences = microcodex::io::readAll((std::filesystem::path(home) / ".config/magpie/settings.json").string());
+            if (preferences) {
+                auto efforts = microcodex::json::findJsonMember(*preferences, "agentEfforts");
+                if (efforts && *efforts) {
+                    auto effort = microcodex::json::jsonStringMember(**efforts, "microcodex");
+                    if (effort && *effort && microcodex::validateReasoningEffort(**effort, "Magpie"))
+                        config.reasoning_effort = std::move(**effort);
+                }
+            }
+        }
         config.endpoint = std::move(*endpoint);
         config.access_token = key ? std::string(key) : std::move(*token);
         (void)applyModelContextLimits(config, microcodex::parseModelContextLimits(*settings));
@@ -668,10 +676,11 @@ std::expected<microcodex::CodexApiConfig, std::string> configureAgent(AgentReque
     config.resume_conversation = std::move(resume_path);
     // Validate the effort before any network attempt so a bad value fails
     // with its own clear error instead of following a models-API warning.
-    auto effort_config = applyEffortEnvironment(config, request.reasoning_effort_explicit);
+    auto effort_config = applyEffortEnvironment(config);
     if (!effort_config) return std::unexpected(effort_config.error());
-    auto provider = configureProvider(config, request.model_explicit, executable);
+    auto provider = configureProvider(config, request.model_explicit || request.resume_id.has_value(), executable);
     if (!provider) return std::unexpected(provider.error());
+    if (config.reasoning_effort.empty()) config.reasoning_effort = default_reasoning_effort;
     if (const char* search = std::getenv("MICROCODEX_WEB_SEARCH"); search && *search) {
         const std::string_view value(search);
         if (value != "0" && value != "1") return std::unexpected("MICROCODEX_WEB_SEARCH must be 0 or 1");
@@ -690,9 +699,12 @@ int runAgent(const std::span<char* const> arguments, const std::string_view exec
         return 1;
     }
 
-    auto resume_path = prepareResume(*request);
-    if (!resume_path) return fail(resume_path.error());
-    auto config = configureAgent(*request, std::move(*resume_path), executable);
+    const auto configure = [executable](AgentRequest options) -> std::expected<microcodex::CodexApiConfig, std::string> {
+        auto path = prepareResume(options);
+        if (!path) return std::unexpected(path.error());
+        return configureAgent(options, std::move(*path), executable);
+    };
+    auto config = configure(*request);
     if (!config) return fail(config.error());
     if (request->serve) {
         return runServe(std::move(*config));
@@ -703,7 +715,10 @@ int runAgent(const std::span<char* const> arguments, const std::string_view exec
 
     auto commands = microcodex::makeBuiltinSlashCommands();
     if (!commands) return fail(commands.error());
-    auto result = microcodex::runInteractive(std::move(*config), *commands);
+    auto result = microcodex::runInteractive(std::move(*config), *commands, executable, [&](std::string id) {
+        request->resume_id = std::move(id);
+        return configure(*request);
+    });
     if (!result) return fail(result.error());
     return 0;
 }

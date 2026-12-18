@@ -34,7 +34,7 @@ PTY.spawn(ARGV.fetch(0)) do |reader, writer, pid|
   writer.write("\x1b[1;3DY")   # Option+Left as a modified arrow, then insert Y.
   writer.write("\x05\x1b\x7f") # End, then Option+Backspace removes YXgamma!.
 
-  writer.write("top\x0amiddle\x0abottom")
+  writer.write("top\x1b[27;2;13~middle\x1b[13;2ubottom")
   writer.write("\x1b[A2")      # Up to the end of middle, then insert 2.
   writer.write("\x1b[A1")      # Up to the same column on the first line.
   writer.write("\x1b[BD")      # Down to the end of the shorter middle line.

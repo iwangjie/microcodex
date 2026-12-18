@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
+#include <memory>
 #include <span>
 #include <string>
 #include <string_view>
@@ -21,12 +22,15 @@ namespace microcodex::ui {
 struct StyledSpan {
     std::string text;
     uintattr_t foreground = TB_DEFAULT;
+    std::shared_ptr<const std::string> link;
 };
 
 struct StyledLine {
     std::vector<StyledSpan> spans;
     uintattr_t background = TB_DEFAULT;
     bool fill_background = false;
+    int prefix_width = 0;
+    bool soft_wrap = false;
 };
 
 std::pair<std::uint32_t, std::size_t> decodeCodepoint(std::string_view text, std::size_t offset);
@@ -34,7 +38,8 @@ int textWidth(std::string_view text);
 
 // Adjacent spans with the same style are combined. This keeps terminal
 // drawing and wrapping cheap when a parser emits many small text pieces.
-void appendSpan(StyledLine& line, std::string_view text, uintattr_t foreground = TB_DEFAULT);
+void appendSpan(StyledLine& line, std::string_view text, uintattr_t foreground = TB_DEFAULT,
+                const std::shared_ptr<const std::string>& link = {});
 
 StyledLine lineWithPrefix(std::initializer_list<StyledSpan> prefix, uintattr_t background = TB_DEFAULT,
                           bool fill_background = false);

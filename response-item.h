@@ -7,6 +7,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace microcodex {
 
@@ -27,7 +28,17 @@ struct ResponseMessage {
     std::string text;
 };
 
-std::string userMessageItem(std::string_view message);
+struct ImageAttachment {
+    std::string label;
+    std::string url;
+};
+
+struct UserInput {
+    std::string text;
+    std::vector<ImageAttachment> images;
+};
+
+std::string userMessageItem(std::string_view message, const std::vector<ImageAttachment>& images = {});
 std::string assistantMessageItem(std::string_view message);
 std::string toolOutputItem(const CodexToolOutput& output);
 

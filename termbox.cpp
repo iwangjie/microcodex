@@ -45,8 +45,8 @@ int extractMetaComposerKey(tb_event* event, std::size_t* consumed) {
 // keys need the same treatment in TB_INPUT_ESC mode: many terminals send
 // Option combinations as an Escape-prefixed pair, which termbox otherwise
 // splits into a standalone Escape and an unmodified key.
-int extractPasteMarker(tb_event* event, std::size_t* consumed, const std::string_view marker,
-                       const unsigned char event_type) {
+int extractSequence(tb_event* event, std::size_t* consumed, const std::string_view marker,
+                    const unsigned char event_type, const unsigned short key = 0) {
     const std::string_view input = pendingInput();
     const std::size_t compared = std::min(input.size(), marker.size());
     if (input.substr(0, compared) != marker.substr(0, compared)) {
@@ -56,6 +56,7 @@ int extractPasteMarker(tb_event* event, std::size_t* consumed, const std::string
         return TB_ERR_NEED_MORE;
     }
     event->type = event_type;
+    event->key = key;
     *consumed = marker.size();
     return TB_OK;
 }
@@ -66,14 +67,21 @@ int extractCustomInput(tb_event* event, std::size_t* consumed) {
         return meta_result;
     }
 
+    for (const std::string_view shift_enter : {"\x1b[27;2;13~", "\x1b[13;2u"}) {
+        const int result = extractSequence(event, consumed, shift_enter, TB_EVENT_KEY, TB_KEY_CTRL_J);
+        if (result != TB_ERR) {
+            return result;
+        }
+    }
+
     constexpr std::string_view start = "\x1b[200~";
     constexpr std::string_view end = "\x1b[201~";
 
-    const int start_result = extractPasteMarker(event, consumed, start, microcodex::terminal::paste_start_event);
+    const int start_result = extractSequence(event, consumed, start, microcodex::terminal::paste_start_event);
     if (start_result != TB_ERR) {
         return start_result;
     }
-    return extractPasteMarker(event, consumed, end, microcodex::terminal::paste_end_event);
+    return extractSequence(event, consumed, end, microcodex::terminal::paste_end_event);
 }
 
 }  // namespace

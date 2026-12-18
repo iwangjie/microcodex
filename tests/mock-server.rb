@@ -37,7 +37,7 @@ def read_request(socket)
 end
 
 def validate_models_request!(request_line, headers)
-  assert(request_line == "GET /models?client_version=0.166.0 HTTP/1.1",
+  assert(request_line == "GET /models?client_version=0.177.0 HTTP/1.1",
          "request did not GET the models endpoint")
   assert(headers["authorization"] == "Bearer test-access-token",
          "models request did not send the isolated access token")
@@ -76,8 +76,13 @@ QUESTIONS = {
 QUESTION_ANSWERS = "My answers to your questions:\n" \
                    "- Which storage should the cache use? Flat JSON files\n" \
                    "- Which platforms must it support? Linux, macOS, BSD"
-# Asked again after the answers; the test dismisses it.
-DISMISSED_QUESTIONS = {question_1: "Anything else?", header_1: "Again", options_1: "Yes: Keep going\nNo: Stop"}.freeze
+# Asked again after the answers; the test dismisses it. The first description
+# is too long for the 100-column test terminal, so its end shows only if it wraps.
+DISMISSED_QUESTIONS = {
+  question_1: "Anything else?", header_1: "Again",
+  options_1: "Yes: Keep going with the next step of the plan and read each file it touches " \
+             "before changing any of it, then report back\nNo: Stop"
+}.freeze
 
 def question_call_response(call_id, questions)
   sse(
@@ -199,7 +204,7 @@ def validate_scenario!(scenario, request_number, payload)
     validate_coding_tools!(payload)
     assert(payload.dig("reasoning", "effort") == "medium",
            "default-model request did not send the default effort")
-    assert(payload["model"] == "gpt-6.2-sol", "default GPT-6.2 model was not sent")
+    assert(payload["model"] == "gpt-6.3-astra", "default GPT-6.3 model was not sent")
     assert(input_text(payload) == "Say hello with the default model",
            "CLI prompt arguments were not joined and sent")
   when "effort"
@@ -280,19 +285,19 @@ def validate_scenario!(scenario, request_number, payload)
     input = payload.fetch("input")
     case request_number
     when 0
-      assert(payload["model"] == "gpt-6.2-sol", "the first slash-command turn did not use the default model")
+      assert(payload["model"] == "gpt-6.3-astra", "the first slash-command turn did not use the default model")
       assert(payload.dig("reasoning", "effort") == "high",
              "/effort picker did not change the reasoning effort to high")
       assert(input.length == 1 && input_text(payload) == "/etc/hosts is fine",
              "slash commands were sent to the model, or an unknown /word was not sent as a message")
     when 1
-      assert(payload["model"] == "gpt-6.2-sol", "the second slash-command turn did not keep the default model")
+      assert(payload["model"] == "gpt-6.3-astra", "the second slash-command turn did not keep the default model")
       assert(payload.dig("reasoning", "effort") == "high",
              "second turn did not keep the selected reasoning effort")
       assert(input.length == 3 && input.last.dig("content", 0, "text") == "second",
              "/new reset the conversation while a turn was running")
     when 2
-      assert(payload["model"] == "gpt-6.2-astra", "/model picker did not change the model to gpt-6.2-astra")
+      assert(payload["model"] == "gpt-6.2-sol", "/model picker did not change the model to gpt-6.2-sol")
       assert(payload.dig("reasoning", "effort") == "low",
              "/effort low did not change the reasoning effort")
       assert(input.length == 1 && input_text(payload) == "third",
@@ -321,9 +326,21 @@ def validate_scenario!(scenario, request_number, payload)
       assert(last_user_text(payload) == QUESTION_ANSWERS,
              "the answers were not sent as the next user message")
     end
+  when "loop"
+    validate_coding_tools!(payload)
+    input = payload.fetch("input")
+    if request_number.zero?
+      assert(input.length == 1 && input_text(payload) == "say hi",
+             "/loop did not send its prompt or sent the command text")
+    else
+      assert(input.length == 3 && input_text(payload) == "say hi" &&
+               input[1].dig("content", 0, "text") == "Loop reply" &&
+               input.last.dig("content", 0, "text") == "say hi",
+             "/loop did not repeat the same prompt for the next turn")
+    end
   when "model-resume"
     validate_coding_tools!(payload)
-    assert(payload["model"] == "gpt-6.2-astra", "resume did not use the model chosen with /model")
+    assert(payload["model"] == "gpt-6.2-sol", "resume did not use the model chosen with /model")
     input = payload.fetch("input")
     assert(input.any? { |item| item.dig("content", 0, "text") == "second" },
            "resumed request did not replay the turns before the model change")
@@ -785,6 +802,8 @@ def response_for(scenario, request_number)
       [200, "OK", "text/event-stream", message_response(text, input_tokens: 120_000)]
     end
   when "model-resume" then [200, "OK", "text/event-stream", message_response("Resumed with the new model")]
+  when "loop"
+    request_number.zero? ? [200, "OK", "text/event-stream", message_response("Loop reply")] : nil
   when "http-error"
     [429, "Too Many Requests", "application/json",
      JSON.generate(error: {message: "rate limited"})]
@@ -872,6 +891,13 @@ def models_response(scenario)
   test_model_context_window = scenario == "compaction-resume" ? 2 : 272_000
   JSON.generate(models: [
     {
+      slug: "gpt-6.3-astra",
+      context_window: 272_000,
+      max_context_window: 872_000,
+      effective_context_window_percent: nil,
+      auto_compact_token_limit: nil
+    },
+    {
       slug: "gpt-6.2-sol",
       context_window: 500_000,
       max_context_window: 872_000,
@@ -955,6 +981,8 @@ expected_requests = if scenario == "context-error-retry"
                       2
                     elsif scenario == "slash-commands"
                       11
+                    elsif scenario == "loop"
+                      2
                     elsif scenario == "sub-agent"
                       5
                     elsif scenario == "tool-round-limit"
@@ -1017,15 +1045,19 @@ while request_number < expected_requests
       end
       validate_common!(request_line, headers, payload)
       validate_scenario!(scenario, request_number, payload)
-      if (scenario == "interrupt-output" && request_number.zero?) || (scenario == "slash-commands" && request_number == 3)
+      if (scenario == "interrupt-output" && request_number.zero?) ||
+         (scenario == "slash-commands" && request_number == 3) ||
+         (scenario == "loop" && request_number == 1)
+        partial = scenario == "loop" ? "Loop partial" : "Partial answer"
         socket.write(
           "HTTP/1.1 200 OK\r\n" \
           "Content-Type: text/event-stream\r\n" \
           "Connection: close\r\n\r\n" \
-          "#{sse(type: "response.output_text.delta", delta: "Partial answer")}"
+          "#{sse(type: "response.output_text.delta", delta: partial)}"
         )
         sleep 0.1
-        File.write(File.join(request_directory, "interrupt-ready"), "ready\n")
+        ready_file = scenario == "loop" ? "loop-ready" : "interrupt-ready"
+        File.write(File.join(request_directory, ready_file), "ready\n")
         begin
           loop do
             sleep 0.05

@@ -171,6 +171,13 @@ std::size_t estimateContextTokens(const std::span<const std::string> items) {
             return std::numeric_limits<std::size_t>::max();
         }
         bytes += item.size();
+        constexpr std::string_view image = R"("type":"input_image","image_url":"data:image/)";
+        for (auto start = item.find(image); start != std::string::npos; start = item.find(image, start)) {
+            const auto end = item.find('"', start + image.size());
+            if (end == std::string::npos) break;
+            if (end - start > 6144) bytes -= end - start - 6144;
+            start = end + 1;
+        }
     }
     // Code and JSON tend to use more tokens per byte than prose. Three
     // bytes per token is intentionally conservative and avoids a tokenizer.

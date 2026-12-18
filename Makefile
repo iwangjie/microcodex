@@ -83,6 +83,10 @@ CXXFLAGS := -std=c++23 $(OPTIMIZATION) $(WARNINGS) -pthread $(PLATFORM_FLAGS) -i
 CFLAGS   := -std=c17 $(OPTIMIZATION) -Wall -Wextra $(PLATFORM_FLAGS) -Ivendor/bearssl/inc -Ivendor/bearssl/src
 LDFLAGS  := $(OPTIMIZATION) $(DEAD_STRIP) -pthread $(PLATFORM_FLAGS)
 LDLIBS   :=
+ifeq ($(UNAME_S),Darwin)
+LDLIBS += -framework AppKit
+$(BUILD_DIR)/desktop.cpp.o: CXXFLAGS += -x objective-c++ -fobjc-arc
+endif
 ifeq ($(STATIC),1)
 # libc++ 19 still marks std::jthread and std::stop_token experimental.
 # MICROCODEX_STATIC_RUNTIME enables size work in main.cpp that only applies when

@@ -38,8 +38,17 @@ struct SetComposerText {
 
 struct ResetConversation {};
 
+struct ResumeConversation {
+    std::string id;
+};
+
 // Request a summary on the worker, without starting a user turn.
 struct CompactConversation {};
+
+// Repeat `prompt` after every completed turn until interrupted.
+struct LoopConversation {
+    std::string prompt;
+};
 
 // Go back to just before turn `turn` and put its user message in the
 // composer. Without a turn the UI opens a picker of recent user messages.
@@ -72,8 +81,9 @@ struct UpdateApi {
     std::function<std::expected<std::string, std::string>(CodexApi&)> apply;
 };
 
-using CommandEffect = std::variant<ShowNotice, ShowError, ResetConversation, CompactConversation, RewindConversation,
-                                   Quit, OpenPicker, UpdateApi, SetComposerText>;
+using CommandEffect =
+    std::variant<ShowNotice, ShowError, ResetConversation, CompactConversation, LoopConversation, RewindConversation,
+                 ResumeConversation, Quit, OpenPicker, UpdateApi, SetComposerText>;
 
 // The facts a command may read. The agent state belongs to the worker
 // thread during a turn, so `agent` is empty while one is running.

@@ -103,7 +103,7 @@ public:
 
     std::vector<StyledLine> render(const std::string_view source) {
         MD_PARSER parser{};
-        parser.flags = MD_FLAG_TABLES | MD_FLAG_STRIKETHROUGH | MD_FLAG_TASKLISTS | MD_FLAG_NOHTML;
+        parser.flags = MD_FLAG_TABLES | MD_FLAG_STRIKETHROUGH | MD_FLAG_TASKLISTS | MD_FLAG_NOHTML | MD_FLAG_PERMISSIVEURLAUTOLINKS;
         parser.enter_block = enterBlockCallback;
         parser.leave_block = leaveBlockCallback;
         parser.enter_span = enterSpanCallback;
@@ -258,7 +258,11 @@ private:
         }
     }
 
-    void enterSpan(const MD_SPANTYPE type, void* /*unused*/) {
+    void enterSpan(const MD_SPANTYPE type, void* detail) {
+        if (type == MD_SPAN_A) {
+            const auto& href = static_cast<MD_SPAN_A_DETAIL*>(detail)->href;
+            if (href.size && href.size <= 8192) link_ = std::make_shared<const std::string>(href.text, href.size);
+        }
         inline_styles_.push_back(spanStyle(type));
         if (type == MD_SPAN_IMG) {
             ensureTextBlock();
@@ -267,6 +271,7 @@ private:
     }
 
     void leaveSpan(const MD_SPANTYPE type, void* /*unused*/) {
+        if (type == MD_SPAN_A) link_.reset();
         if (type == MD_SPAN_IMG) {
             appendCurrent("]");
         }
@@ -403,9 +408,9 @@ private:
             std::string flattened(text);
             std::ranges::replace(flattened, '\r', ' ');
             std::ranges::replace(flattened, '\n', ' ');
-            appendSpan(current_, flattened, currentStyle());
+            appendSpan(current_, flattened, currentStyle(), link_);
         } else {
-            appendSpan(current_, text, currentStyle());
+            appendSpan(current_, text, currentStyle(), link_);
         }
     }
 
@@ -509,7 +514,7 @@ private:
                 const std::vector<StyledSpan>& cell = column < row.size() ? row[column] : empty;
                 const uintattr_t header_style = row_index == 0 ? TB_BOLD : TB_DEFAULT;
                 for (const StyledSpan& span : cell) {
-                    appendSpan(line, span.text, mergeStyle(span.foreground, header_style));
+                    appendSpan(line, span.text, mergeStyle(span.foreground, header_style), span.link);
                 }
                 const int cell_width = textWidth(plainText(cell));
                 const std::size_t padding = widths[column] > static_cast<std::size_t>(cell_width)
@@ -547,7 +552,7 @@ private:
                     column < headers.size() ? plainText(headers[column]) : "Column " + std::to_string(column + 1);
                 appendSpan(content, header + ": ", TB_BOLD);
                 for (const StyledSpan& span : row[column]) {
-                    appendSpan(content, span.text, span.foreground);
+                    appendSpan(content, span.text, span.foreground, span.link);
                 }
                 appendLines(lines_, wrapStyledSpans(content.spans, width_, {},
                                                     lineWithPrefix({{.text = "  ", .foreground = TB_DEFAULT}})));
@@ -588,6 +593,7 @@ private:
     StyledLine first_prefix_;
     StyledLine continuation_prefix_;
     std::vector<uintattr_t> inline_styles_;
+    std::shared_ptr<const std::string> link_;
     std::vector<ListState> lists_;
     std::optional<TableState> table_;
     std::string code_;

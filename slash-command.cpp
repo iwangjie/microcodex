@@ -154,6 +154,19 @@ public:
     }
 };
 
+class LoopCommand final : public microcodex::SlashCommand {
+public:
+    [[nodiscard]] std::string_view name() const override { return "loop"; }
+    [[nodiscard]] std::string_view description() const override { return "Repeat a prompt continuously"; }
+    [[nodiscard]] std::string_view argumentHint() const override { return "<prompt>"; }
+
+    [[nodiscard]] std::vector<CommandEffect> run(const std::string_view arguments,
+                                                 const CommandSnapshot& /*snapshot*/) const override {
+        if (arguments.empty()) return {microcodex::ShowError{"Usage: /loop <prompt>"}};
+        return {microcodex::LoopConversation{std::string(arguments)}};
+    }
+};
+
 class RewindCommand final : public microcodex::SlashCommand {
 public:
     [[nodiscard]] std::string_view name() const override { return "rewind"; }
@@ -166,6 +179,17 @@ public:
         auto turn = microcodex::json::unsignedInteger<std::uint64_t>(arguments);
         if (!turn || *turn == 0) return {microcodex::ShowError{"Usage: /rewind [turn]"}};
         return {microcodex::RewindConversation{turn}};
+    }
+};
+
+class ResumeCommand final : public microcodex::SlashCommand {
+public:
+    [[nodiscard]] std::string_view name() const override { return "resume"; }
+    [[nodiscard]] std::string_view description() const override { return "Resume a saved conversation"; }
+    [[nodiscard]] std::string_view argumentHint() const override { return "[id]"; }
+
+    [[nodiscard]] std::vector<CommandEffect> run(std::string_view arguments, const CommandSnapshot&) const override {
+        return {microcodex::ResumeConversation{std::string(arguments)}};
     }
 };
 
@@ -270,7 +294,9 @@ std::expected<SlashCommandRegistry, std::string> makeBuiltinSlashCommands() {
              std::shared_ptr<const SlashCommand>(std::make_shared<ModelCommand>()),
              std::shared_ptr<const SlashCommand>(std::make_shared<EffortCommand>()),
              std::shared_ptr<const SlashCommand>(std::make_shared<CompactCommand>()),
+             std::shared_ptr<const SlashCommand>(std::make_shared<LoopCommand>()),
              std::shared_ptr<const SlashCommand>(std::make_shared<RewindCommand>()),
+             std::shared_ptr<const SlashCommand>(std::make_shared<ResumeCommand>()),
              std::shared_ptr<const SlashCommand>(std::make_shared<NewCommand>()),
              std::shared_ptr<const SlashCommand>(std::make_shared<StatusCommand>()),
              std::shared_ptr<const SlashCommand>(std::make_shared<QuitCommand>()),

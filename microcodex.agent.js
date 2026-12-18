@@ -1,6 +1,7 @@
 export const agent = {
   id: "microcodex",
   name: "MicroCodex",
+  effort: true,
   bin: "microcodex-magpie",
   dir: "~/.config/microcodex",
   config: "~/.config/microcodex/magpie.json",

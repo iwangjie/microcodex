@@ -20,6 +20,7 @@
 #include <mutex>
 #include <optional>
 #include <ranges>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -32,8 +33,10 @@
 #include "conversation.h"
 #include "edit.h"
 #include "event-emitter.h"
+#include "desktop.h"
 #include "markdown.h"
 #include "response-item.h"
+#include "rex.h"
 #include "shell-highlight.h"
 #include "slash-command.h"
 #include "styled-text.h"
@@ -113,16 +116,40 @@ struct OpenQuestions {
     std::size_t selected = 0;
 };
 
+struct LinkArea {
+    int row;
+    int first;
+    int end;
+    std::shared_ptr<const std::string> target;
+};
+
 struct UiState {
+    std::vector<LinkArea> links;
+    std::vector<StyledLine> rows;
+    int top = 0;
+    using Point = std::pair<int, int>;
+    Point anchor{}, focus{};
+    bool selecting = false;
+    bool dragged = false;
     std::deque<UiEntry> transcript;
     std::vector<std::pair<std::string, std::string>> pending_pastes;
     std::string input;
     std::string paste;
     std::string status = "Ready";
+    std::string_view activity = "idle";
+    std::string topic;
+    std::size_t queued = 0;
+    std::size_t image_number = 0;
+    std::size_t turn_image_bytes = 0;
+    bool rex = false;
+    bool starting = false;
+    std::chrono::steady_clock::time_point launched;
     std::string active_model;
     std::string active_effort;
     // The open slash-command picker. While it is set it takes the keys.
     std::optional<microcodex::OpenPicker> picker;
+    std::optional<std::string> resume_id;
+    std::string loop_prompt;
     // The questions of the running turn's last successful ask_user_question
     // call. They open in `question` when the turn ends.
     std::vector<microcodex::UserQuestion> asked_questions;
@@ -343,6 +370,9 @@ std::expected<void, std::string> loadSavedHistory(UiState& state, microcodex::Co
             if (!added) return added;
         }
     }
+    for (const auto& entry : state.transcript) {
+        if (entry.kind == EntryKind::User) state.topic = entry.text.substr(0, 80);
+    }
     state.scroll = 0;
     state.dirty = true;
     return {};
@@ -357,6 +387,7 @@ void finishAssistantEntries(UiState& state, const std::string_view turn_id) {
 }
 
 void addMessage(UiState& state, const EntryKind kind, const std::string_view text) {
+    state.dirty = true;
     addEntry(state, {
                         .kind = kind,
                         .turn_id = {},
@@ -1077,7 +1108,7 @@ void appendAssistantLines(std::vector<StyledLine>& lines, UiEntry& entry, const 
         appendSpan(line, first_content_line ? "• " : "  ", first_content_line ? muted_foreground | TB_DIM : TB_DEFAULT);
         first_content_line = false;
         for (const StyledSpan& span : source.spans) {
-            appendSpan(line, span.text, span.foreground);
+            appendSpan(line, span.text, span.foreground, span.link);
         }
         lines.push_back(std::move(line));
     }
@@ -1162,6 +1193,7 @@ StyledLine workingLine(const UiState& state) {
     }
 
     const auto seconds = std::max<std::int64_t>(0, elapsed_milliseconds / 1000);
+    if (state.queued) appendSpan(line, " · " + std::to_string(state.queued) + " queued", question_foreground);
     appendSpan(line, " (" + std::to_string(seconds) + "s • esc / ctrl + c to interrupt)", muted_foreground | TB_DIM);
     return line;
 }
@@ -1181,9 +1213,16 @@ StyledLine footerLine(const UiState& state, const bool turn_active, const Overla
     } else {
         appendSpan(line, "  ", muted_foreground);
     }
-    appendSpan(line, state.active_model + " " + state.active_effort + "  ·  ", muted_foreground);
+    if (!state.rex || tb_width() >= 82) {
+        const auto model = std::string_view(state.active_model);
+        appendSpan(line, state.rex ? model.substr(model.rfind('/') + 1) : model, state.rex ? 80 : muted_foreground);
+        appendSpan(line, " " + state.active_effort + "  ·  ", muted_foreground);
+    }
     std::string_view keys = turn_active ? "enter steer   esc / ctrl + c interrupt   ctrl + q quit"
                                         : "enter send   ctrl + j newline   ctrl + r reset   ctrl + c clear / quit";
+    if (state.rex) {
+        keys = turn_active ? "enter steer   esc stop   ctrl+q quit" : "enter send   ctrl+j newline   ctrl+v image   ctrl+q quit";
+    }
     if (overlay == Overlay::CommandMenu) {
         keys = "↑ / ↓ select   tab complete   enter run";
     } else if (overlay == Overlay::Picker) {
@@ -1200,7 +1239,7 @@ StyledLine footerLine(const UiState& state, const bool turn_active, const Overla
     return line;
 }
 
-void drawLine(const int row, const StyledLine& line, const int width) {
+void drawLine(const int row, const StyledLine& line, const int width, std::vector<LinkArea>* links = nullptr) {
     if (row < 0 || row >= tb_height()) {
         return;
     }
@@ -1215,7 +1254,9 @@ void drawLine(const int row, const StyledLine& line, const int width) {
             break;
         }
         tb_print(column, row, span.foreground, line.background, span.text.c_str());
-        column += textWidth(span.text);
+        const int end = column + textWidth(span.text);
+        if (links && span.link) links->push_back({row, column, std::min(end, width), span.link});
+        column = end;
     }
 }
 
@@ -1225,30 +1266,48 @@ std::size_t overlayWindowStart(const std::size_t selected, const std::size_t row
     return selected >= rows ? selected - rows + 1 : 0;
 }
 
+// Wraps `text` after `prefix`, lining continuation rows up under the text.
+// When that leaves too few columns, continuation rows start near the left
+// edge instead.
+void appendWrappedAfter(std::vector<StyledLine>& lines, const StyledLine& prefix,
+                        const std::span<const StyledSpan> text, const int width) {
+    constexpr int minimum_text_columns = 20;
+    constexpr int narrow_indent = 4;
+    int indent = 0;
+    for (const StyledSpan& span : prefix.spans) {
+        indent += textWidth(span.text);
+    }
+    if (width - indent < minimum_text_columns) indent = std::min(indent, narrow_indent);
+    appendLines(lines, wrapStyledSpans(text, width, prefix,
+                                       lineWithPrefix({{.text = std::string(static_cast<std::size_t>(indent), ' ')}})));
+}
+
 void appendOverlayRow(std::vector<StyledLine>& lines, const bool selected, const std::string_view label,
-                      const std::size_t label_width, const std::string_view description) {
-    StyledLine line;
-    appendSpan(line, selected ? "› " : "  ", selected ? TB_DEFAULT | TB_BOLD : muted_foreground);
+                      const std::size_t label_width, const std::string_view description, const int width) {
+    StyledLine prefix;
+    appendSpan(prefix, selected ? "› " : "  ", selected ? TB_DEFAULT | TB_BOLD : muted_foreground);
     std::string padded(label);
     padded.resize(std::max(label_width, label.size()) + 3, ' ');
-    appendSpan(line, padded, selected ? TB_DEFAULT | TB_BOLD : TB_DEFAULT);
-    appendSpan(line, description, muted_foreground | TB_DIM);
-    lines.push_back(std::move(line));
+    appendSpan(prefix, padded, selected ? TB_DEFAULT | TB_BOLD : TB_DEFAULT);
+    const StyledSpan text{.text = std::string(description), .foreground = muted_foreground};
+    appendWrappedAfter(lines, prefix, {&text, 1}, width);
 }
 
 // The question being answered, its options and the "Other" row.
-std::vector<StyledLine> questionLines(const OpenQuestions& open) {
+std::vector<StyledLine> questionLines(const OpenQuestions& open, const int width) {
     std::vector<StyledLine> lines;
     const microcodex::UserQuestion& question = open.questions[open.answers.size()];
+    StyledLine prefix;
+    if (!question.header.empty()) appendSpan(prefix, "  [" + question.header + "]", question_foreground | TB_BOLD);
+    appendSpan(prefix, "  ", TB_DEFAULT);
     StyledLine text;
-    if (!question.header.empty()) appendSpan(text, "  [" + question.header + "]", question_foreground | TB_BOLD);
-    appendSpan(text, "  " + question.question, TB_DEFAULT | TB_BOLD);
+    appendSpan(text, question.question, TB_DEFAULT | TB_BOLD);
     if (open.questions.size() > 1) {
         appendSpan(text,
                    "  (" + std::to_string(open.answers.size() + 1) + "/" + std::to_string(open.questions.size()) + ")",
                    muted_foreground);
     }
-    lines.push_back(std::move(text));
+    appendWrappedAfter(lines, prefix, text.spans, width);
     std::size_t label_width = 0;
     for (const microcodex::QuestionOption& option : question.options) {
         label_width = std::max(label_width, option.label.size());
@@ -1258,29 +1317,30 @@ std::vector<StyledLine> questionLines(const OpenQuestions& open) {
         if (question.multi_select) label += open.checked[index] ? "[x] " : "[ ] ";
         label += question.options[index].label;
         appendOverlayRow(lines, index == open.selected, label, label_width + (question.multi_select ? 7 : 3),
-                         question.options[index].description);
+                         question.options[index].description, width);
     }
     const bool on_other = open.selected == question.options.size();
     StyledLine other;
     appendSpan(other, on_other ? "› " : "  ", on_other ? TB_DEFAULT | TB_BOLD : muted_foreground);
     appendSpan(other,
                std::to_string(question.options.size() + 1) + ". Other: ", on_other ? TB_DEFAULT | TB_BOLD : TB_DEFAULT);
-    appendSpan(other, open.other.empty() ? "type your own answer" : open.other + (on_other ? "▏" : ""),
-               open.other.empty() ? muted_foreground | TB_DIM : TB_DEFAULT);
-    lines.push_back(std::move(other));
+    const StyledSpan answer{
+        .text = open.other.empty() ? "type your own answer" : open.other + (on_other ? "▏" : ""),
+        .foreground = static_cast<uintattr_t>(open.other.empty() ? muted_foreground | TB_DIM : TB_DEFAULT)};
+    appendWrappedAfter(lines, other, {&answer, 1}, width);
     return lines;
 }
 
 // The open questions or picker, or the commands matching the composer
-// input. Rows past the terminal width are cut by drawLine().
-std::vector<StyledLine> overlayLines(const UiState& state, const microcodex::SlashCommandRegistry& commands) {
-    if (state.question) return questionLines(*state.question);
+// input, wrapped to the terminal width.
+std::vector<StyledLine> overlayLines(const UiState& state, const microcodex::SlashCommandRegistry& commands,
+                                     const int width) {
+    if (state.question) return questionLines(*state.question, width);
     std::vector<StyledLine> lines;
     if (state.picker) {
         const microcodex::OpenPicker& picker = *state.picker;
-        StyledLine title;
-        appendSpan(title, "  " + picker.title, TB_DEFAULT | TB_BOLD);
-        lines.push_back(std::move(title));
+        const StyledSpan title{.text = picker.title, .foreground = TB_DEFAULT | TB_BOLD};
+        appendWrappedAfter(lines, lineWithPrefix({{.text = "  "}}), {&title, 1}, width);
         std::size_t label_width = 0;
         for (const microcodex::PickerOption& option : picker.options) {
             label_width = std::max(label_width, option.label.size());
@@ -1289,7 +1349,7 @@ std::vector<StyledLine> overlayLines(const UiState& state, const microcodex::Sla
         const std::size_t start = overlayWindowStart(picker.selected, rows);
         for (std::size_t index = start; index < start + rows; ++index) {
             const microcodex::PickerOption& option = picker.options[index];
-            appendOverlayRow(lines, index == picker.selected, option.label, label_width, option.description);
+            appendOverlayRow(lines, index == picker.selected, option.label, label_width, option.description, width);
         }
         return lines;
     }
@@ -1308,7 +1368,7 @@ std::vector<StyledLine> overlayLines(const UiState& state, const microcodex::Sla
     const std::size_t rows = std::min(matches.size(), maximum_overlay_rows);
     const std::size_t start = overlayWindowStart(selected, rows);
     for (std::size_t index = start; index < start + rows; ++index) {
-        appendOverlayRow(lines, index == selected, labels[index], label_width, matches[index]->description());
+        appendOverlayRow(lines, index == selected, labels[index], label_width, matches[index]->description(), width);
     }
     return lines;
 }
@@ -1371,8 +1431,36 @@ ComposerLayout composerLayout(const WrappedText& prompt, const int height, const
 
 // Draws the bottom of the transcript into the body rows, honoring and
 // clamping the scroll offset.
+void selectRow(const UiState& state, int index, std::string* copy = nullptr) {
+    const auto [first, last] = std::minmax(state.anchor, state.focus);
+    if (!state.dragged || index < first.first || index > last.first) return;
+    const auto& line = state.rows[static_cast<std::size_t>(index)];
+    if (copy && index != first.first && !line.soft_wrap) *copy += '\n';
+    int x = 0;
+    bool selected = false;
+    for (const auto& span : line.spans) {
+        for (std::size_t i = 0; i < span.text.size();) {
+            const auto [ch, bytes] = decodeCodepoint(span.text, i);
+            const int width = tb_wcwidth(ch);
+            if (width > 0) {
+                selected = x >= line.prefix_width && UiState::Point{index, x + width - 1} >= first &&
+                           UiState::Point{index, x} <= last;
+                if (selected && !copy) {
+                    tb_cell* cell = nullptr;
+                    if (tb_get_cell(x, index - state.top, 1, &cell) == TB_OK) cell->fg ^= TB_REVERSE;
+                }
+                x += width;
+            }
+            if (selected && copy) copy->append(span.text, i, bytes);
+            i += bytes;
+        }
+    }
+}
+
 void drawTranscript(const int body_rows, UiState& state, const int width) {
-    const std::vector<StyledLine> transcript = transcriptLines(state, width);
+    state.links.clear();
+    if (!state.selecting) state.rows = transcriptLines(state, width);
+    const auto& transcript = state.rows;
     const auto visible_rows = static_cast<std::size_t>(body_rows);
     const std::size_t maximum_scroll = transcript.size() > visible_rows ? transcript.size() - visible_rows : 0;
     state.scroll = std::min(state.scroll, maximum_scroll);
@@ -1380,9 +1468,11 @@ void drawTranscript(const int body_rows, UiState& state, const int width) {
     const std::size_t transcript_end = transcript.size() - state.scroll;
     const std::size_t transcript_start = transcript_end > visible_rows ? transcript_end - visible_rows : 0;
     int row = body_rows - static_cast<int>(transcript_end - transcript_start);
+    state.top = static_cast<int>(transcript_start) - row;
     for (std::size_t index = transcript_start; index < transcript_end; ++index, ++row) {
         if (row >= 0) {
-            drawLine(row, transcript[index], width);
+            drawLine(row, transcript[index], width, &state.links);
+            selectRow(state, static_cast<int>(index));
         }
     }
 }
@@ -1397,7 +1487,7 @@ void drawPrompt(const UiState& state, const WrappedText& prompt, const ComposerL
             .fill_background = true,
         };
         if (index == 0 && prompt.lines[index].starts_with("›")) {
-            appendSpan(line, "›", TB_DEFAULT | TB_BOLD);
+            appendSpan(line, "›", (state.rex ? 80 : TB_DEFAULT) | TB_BOLD);
             appendSpan(line, std::string_view(prompt.lines[index]).substr(3));
         } else {
             appendSpan(line, prompt.lines[index]);
@@ -1406,6 +1496,32 @@ void drawPrompt(const UiState& state, const WrappedText& prompt, const ComposerL
             appendSpan(line, "Ask MicroCodex to do anything", muted_foreground | TB_DIM);
         }
         drawLine(prompt_top + prompt_row, line, width);
+    }
+}
+
+void drawWelcome(UiState& state, int rows, int width) {
+    const auto elapsed = std::chrono::steady_clock::now() - state.launched;
+    const auto frame = std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count() / 32;
+    if (frame >= 18 || rows < 5 || width < 24) state.starting = false;
+    if (rows < 5 || width < 24) return;
+    constexpr std::string_view word = "MICROCODEX";
+    StyledLine logo;
+    appendSpan(logo, std::string(static_cast<std::size_t>((width - 16) / 2), ' '));
+    appendSpan(logo, "⟨ ", 38);
+    appendSpan(logo, "◆ ", 80 | TB_BOLD);
+    for (std::size_t index = 0; index < word.size(); ++index) {
+        const auto distance = frame - static_cast<long>(index);
+        const uintattr_t shade = !state.starting || distance > 3 ? (index < 5 ? 80 : 117) :
+                                 distance < 0 ? 240 : distance == 0 ? 231 : 159;
+        appendSpan(logo, word.substr(index, 1), shade | TB_BOLD);
+    }
+    appendSpan(logo, " ⟩", 38);
+    drawLine(rows / 2 - 1, logo, width);
+    if (width >= 46) {
+        StyledLine hints;
+        constexpr std::string_view hint = "/ commands    ctrl+v image    ctrl+g attach";
+        appendSpan(hints, std::string((static_cast<std::size_t>(width) - hint.size()) / 2, ' ') + std::string(hint), 245);
+        drawLine(rows / 2 + 1, hints, width);
     }
 }
 
@@ -1422,10 +1538,12 @@ int render(UiState& state, const microcodex::SlashCommandRegistry& commands, con
     }
 
     const WrappedText prompt = wrapText(state.input, width, "› ", "  ", state.input_cursor);
-    const std::vector<StyledLine> overlay = overlayLines(state, commands);
+    const std::vector<StyledLine> overlay = overlayLines(state, commands, width);
     const ComposerLayout layout = composerLayout(prompt, height, turn_active, overlay.size());
     const int body_rows = std::max(0, height - layout.lowerRows());
     drawTranscript(body_rows, state, width);
+    if (state.rex && state.transcript.empty() && !turn_active && state.input.empty()) drawWelcome(state, body_rows, width);
+    else state.starting = false;
 
     if (layout.working_rows != 0) {
         state.working_row = body_rows + 1;
@@ -1471,15 +1589,17 @@ int render(UiState& state, const microcodex::SlashCommandRegistry& commands, con
 }
 
 // The composer text with each paste label replaced by its pasted text.
-std::string composerMessage(const UiState& state) {
+microcodex::UserInput composerMessage(UiState& state) {
     std::string message = state.input;
-    for (const auto& [placeholder, paste] : state.pending_pastes) {
+    std::vector<microcodex::ImageAttachment> images;
+    for (auto& [placeholder, paste] : state.pending_pastes) {
         const std::size_t position = message.find(placeholder);
         if (position != std::string::npos) {
-            message.replace(position, placeholder.size(), paste);
+            if (placeholder.starts_with("[Image ")) images.push_back({placeholder, std::move(paste)});
+            else message.replace(position, placeholder.size(), paste);
         }
     }
-    return message;
+    return {std::move(message), std::move(images)};
 }
 
 void setComposerText(UiState& state, std::string text) {
@@ -1496,26 +1616,29 @@ void clearComposer(UiState& state) {
 
 // A message starts a turn; no message requests manual compaction. Both own
 // the same worker slot so interrupt, quit and command refusal work for either.
-void startWorker(UiState& state, microcodex::CodexApi& api, TurnFuture& turn, std::optional<std::string> message) {
+void startWorker(UiState& state, microcodex::CodexApi& api, TurnFuture& turn,
+                 std::optional<microcodex::UserInput> message) {
     const bool compacting = !message;
     try {
         turn = std::async(std::launch::async, [&api, message = std::move(message)]() -> TurnResult {
             if (!message) return api.compactConversation();
-            auto response = api.sendUserMessage(*message);
+            auto response = api.sendUserMessage(message->text, message->images);
             if (!response) return std::unexpected(std::move(response.error()));
             return {};
         });
         state.compacting = compacting;
+        state.activity = "working";
         state.turn_started_at = std::chrono::steady_clock::now();
         state.status = compacting ? "Compacting context..." : "Starting turn...";
     } catch (const std::exception& error) {
         state.status = compacting ? "Could not start compaction" : "Could not start turn";
+        state.activity = "error";
         addNoticeOnce(state, EntryKind::Error, state.status + ": " + error.what());
     }
     state.dirty = true;
 }
 
-void sendMessage(UiState& state, microcodex::CodexApi& api, TurnFuture& turn, std::string message);
+void sendMessage(UiState& state, microcodex::CodexApi& api, TurnFuture& turn, microcodex::UserInput message);
 
 void startTurn(UiState& state, microcodex::CodexApi& api, TurnFuture& turn) {
     if (state.compacting || state.interrupt_requested) {
@@ -1529,19 +1652,20 @@ void startTurn(UiState& state, microcodex::CodexApi& api, TurnFuture& turn) {
         return;
     }
 
-    std::string message = composerMessage(state);
+    auto message = composerMessage(state);
     clearComposer(state);
     sendMessage(state, api, turn, std::move(message));
 }
 
-void sendMessage(UiState& state, microcodex::CodexApi& api, TurnFuture& turn, std::string message) {
+void sendMessage(UiState& state, microcodex::CodexApi& api, TurnFuture& turn, microcodex::UserInput message) {
     state.scroll = 0;
+    for (const auto& image : message.images) state.turn_image_bytes += image.url.size();
     addEntry(state, {
                         .kind = EntryKind::User,
                         .turn_id = {},
                         .call_id = {},
                         .title = "you",
-                        .text = message,
+                        .text = message.text,
                         .output = {},
                         .markdown_cache = {},
                         .edit = {},
@@ -1549,8 +1673,10 @@ void sendMessage(UiState& state, microcodex::CodexApi& api, TurnFuture& turn, st
 
     if (turn.valid()) {
         api.steer(std::move(message));
+        ++state.queued;
         state.dirty = true;
     } else {
+        state.topic = message.text.substr(0, 80);
         startWorker(state, api, turn, std::move(message));
     }
 }
@@ -1560,9 +1686,12 @@ void collectFinishedTurn(UiState& state, PendingEvents& pending, TurnFuture& tur
         return;
     }
 
-    state.interrupt_requested = false;
+    const bool interrupted = std::exchange(state.interrupt_requested, false);
+    state.activity = "error";
     try {
         TurnResult result = turn.get();
+        if (result) state.activity = "done";
+        else if (interrupted) state.activity = "idle";
         // All normal terminal events are emitted before sendUserMessage()
         // returns. Drain once more before deciding whether an error still
         // needs to be displayed.
@@ -1587,10 +1716,14 @@ void collectFinishedTurn(UiState& state, PendingEvents& pending, TurnFuture& tur
     }
 
     state.compacting = false;
+    state.turn_image_bytes = 0;
     auto unsent = api.takeSteering();
     if (!unsent.empty()) {
         for (auto message = unsent.rbegin(); message != unsent.rend(); ++message) {
-            state.input.insert(0, *message + (state.input.empty() ? "" : "\n"));
+            for (auto& image : message->images) {
+                state.pending_pastes.emplace_back(std::move(image.label), std::move(image.url));
+            }
+            state.input.insert(0, message->text + (state.input.empty() ? "" : "\n"));
         }
         state.input_cursor = state.input.size();
         addMessage(state, EntryKind::Notice, "Unsent guidance returned to input");
@@ -1602,6 +1735,9 @@ void collectFinishedTurn(UiState& state, PendingEvents& pending, TurnFuture& tur
         state.asked_questions.clear();
         open.checked.assign(open.questions.front().options.size(), false);
         state.question = std::move(open);
+        state.activity = "blocked";
+    } else if (!state.loop_prompt.empty() && !state.compacting && !state.question && !interrupted) {
+        sendMessage(state, api, turn, {.text = state.loop_prompt});
     }
 }
 
@@ -1616,10 +1752,13 @@ void resetConversation(UiState& state, microcodex::CodexApi& api, const TurnFutu
     if (!reset) {
         state.status = reset.error();
     } else {
+        state.loop_prompt.clear();
         state.transcript.clear();
         state.transcript_bytes = 0;
         state.scroll = 0;
         state.status = "Conversation reset";
+        state.activity = "idle";
+        state.topic.clear();
     }
     state.dirty = true;
 }
@@ -1668,6 +1807,35 @@ void rewindConversation(UiState& state, microcodex::CodexApi& api, const TurnFut
     state.status = "Rewound to turn " + std::to_string(*target);
 }
 
+void requestResume(UiState& state, const microcodex::CodexApi& api, std::string id) {
+    const auto current = api.conversationId();
+    if (!id.empty()) {
+        if (current && (id == *current || id == *current + ".jsonl")) {
+            addMessage(state, EntryKind::Notice, "Already in this conversation");
+            return;
+        }
+        state.resume_id = std::move(id);
+        return;
+    }
+    auto directory = microcodex::conversationDirectory();
+    if (!directory) return addMessage(state, EntryKind::Error, directory.error());
+    auto conversations = microcodex::listConversations(*directory);
+    if (!conversations) return addMessage(state, EntryKind::Error, conversations.error());
+    microcodex::OpenPicker picker{.title = "Resume conversation"};
+    for (const auto& entry : *conversations) {
+        const auto& metadata = entry.metadata;
+        if (metadata.id == current) continue;
+        auto preview = microcodex::conversationPreview(entry.path);
+        if (!preview) continue;
+        if (preview->size() > 96) preview->resize(previousUtf8(*preview, 97));
+        const auto folder = std::filesystem::path(metadata.working_directory).filename().string();
+        picker.options.push_back({metadata.created_at, *preview + "  " + folder + "  " + metadata.id,
+                                  "/resume " + entry.path.stem().string()});
+    }
+    if (picker.options.empty()) return addMessage(state, EntryKind::Notice, "No other saved conversations");
+    state.picker = std::move(picker);
+}
+
 template <typename... Handlers>
 struct Overloaded : Handlers... {
     using Handlers::operator()...;
@@ -1680,12 +1848,17 @@ void applyCommandEffect(UiState& state, microcodex::CodexApi& api, TurnFuture& t
                    [&state](microcodex::ShowError& error) { addMessage(state, EntryKind::Error, error.text); },
                    [&state](microcodex::SetComposerText& draft) { setComposerText(state, std::move(draft.text)); },
                    [&](microcodex::ResetConversation& /*reset*/) { resetConversation(state, api, turn); },
+                   [&](microcodex::ResumeConversation& resume) { requestResume(state, api, std::move(resume.id)); },
                    [&](microcodex::CompactConversation& /*compact*/) {
                        if (turn.valid()) {
                            addMessage(state, EntryKind::Error, "Cannot compact context while a turn is running");
                            return;
                        }
                        startWorker(state, api, turn, std::nullopt);
+                   },
+                   [&](microcodex::LoopConversation& loop) {
+                       state.loop_prompt = std::move(loop.prompt);
+                       sendMessage(state, api, turn, {.text = state.loop_prompt});
                    },
                    [&](microcodex::RewindConversation& rewind) { rewindConversation(state, api, turn, rewind.turn); },
                    [&state](microcodex::Quit& /*quit*/) { state.quitting = true; },
@@ -1738,7 +1911,9 @@ bool runCommand(UiState& state, microcodex::CodexApi& api, TurnFuture& turn,
 
 void submitInput(UiState& state, microcodex::CodexApi& api, TurnFuture& turn,
                  const microcodex::SlashCommandRegistry& commands) {
-    if (state.input.starts_with('/') && runCommand(state, api, turn, commands, composerMessage(state))) {
+    if (state.input.starts_with('/') && !std::ranges::any_of(state.pending_pastes, [](const auto& entry) {
+            return entry.first.starts_with("[Image ");
+        }) && runCommand(state, api, turn, commands, composerMessage(state).text)) {
         return;
     }
     startTurn(state, api, turn);
@@ -1780,7 +1955,7 @@ void answerQuestion(UiState& state, OpenQuestions& open, microcodex::CodexApi& a
         message += "\n- " + open.questions[index].question + " " + open.answers[index];
     }
     state.question.reset();
-    sendMessage(state, api, turn, std::move(message));
+    sendMessage(state, api, turn, {.text = std::move(message)});
 }
 
 // The open questions are modal like a picker. Up and Down select, a digit
@@ -1952,6 +2127,7 @@ bool handleQuitOrJumpKey(UiState& state, const tb_event& event) {
 
 void interruptOrClearInput(UiState& state, microcodex::CodexApi& api, const TurnFuture& turn) {
     if (turn.valid()) {
+        state.loop_prompt.clear();
         api.interrupt();
         state.interrupt_requested = true;
         state.status = "Interrupting turn...";
@@ -1960,6 +2136,9 @@ void interruptOrClearInput(UiState& state, microcodex::CodexApi& api, const Turn
         state.pending_pastes.clear();
         state.input_cursor = 0;
         state.status = "Input cleared";
+    } else if (!state.loop_prompt.empty()) {
+        state.loop_prompt.clear();
+        state.status = "Loop stopped";
     }
     state.dirty = true;
 }
@@ -1967,6 +2146,29 @@ void interruptOrClearInput(UiState& state, microcodex::CodexApi& api, const Turn
 // Interrupting, quitting with Ctrl-D, resetting, and erasing to either end
 // of the input.
 bool handleControlKey(UiState& state, microcodex::CodexApi& api, const TurnFuture& turn, const tb_event& event) {
+    if (event.key == TB_KEY_CTRL_V || event.key == TB_KEY_CTRL_G) {
+        const bool from_path = event.key == TB_KEY_CTRL_G;
+        auto image = from_path ? microcodex::imageFile(state.input) : microcodex::clipboardImage();
+        std::size_t bytes = state.turn_image_bytes;
+        for (const auto& [label, data] : state.pending_pastes) {
+            if (label.starts_with("[Image ")) bytes += data.size();
+        }
+        if (!image || image->size() + bytes > 8 * 1024 * 1024) {
+            addMessage(state, EntryKind::Error, image ? "Too many images in this turn" : image.error());
+            return true;
+        }
+        if (from_path) clearComposer(state);
+        std::string label;
+        do {
+            label = "[Image " + std::to_string(++state.image_number) + "]";
+        } while (state.input.contains(label));
+        keepCursorOutsidePaste(state);
+        state.input.insert(state.input_cursor, label);
+        state.input_cursor += label.size();
+        state.pending_pastes.emplace_back(label, std::move(*image));
+        state.dirty = true;
+        return true;
+    }
     if (event.key == TB_KEY_CTRL_C && (state.interrupt_requested ||
         (!turn.valid() && state.input.empty() && state.pending_pastes.empty()))) {
         state.quitting = true;
@@ -2095,6 +2297,7 @@ bool handleScrollKey(UiState& state, const tb_event& event) {
 
 void handleKey(UiState& state, microcodex::CodexApi& api, TurnFuture& turn,
                const microcodex::SlashCommandRegistry& commands, const tb_event& event) {
+    if (!turn.valid() && !state.question && event.type == TB_EVENT_KEY) state.activity = "idle";
     const std::size_t input_size = state.input.size();
     const bool handled =
         handleQuestionKey(state, api, turn, event) || handlePickerKey(state, api, turn, commands, event) ||
@@ -2104,14 +2307,53 @@ void handleKey(UiState& state, microcodex::CodexApi& api, TurnFuture& turn,
     if (!handled && event.ch != 0 && (tb_iswprint(event.ch) != 0)) {
         insertCodepoint(state, event.ch);
     }
+    if (state.activity == "blocked" && !state.question) state.activity = "idle";
     // Editing the filter starts the command menu from its first entry.
     if (state.input.size() != input_size) state.command_selection = 0;
+}
+
+void handleSelection(UiState& state, const tb_event& event) {
+    const int row = state.top + event.y;
+    const int end = static_cast<int>(state.rows.size() - std::min(state.scroll, state.rows.size()));
+    if (!end) {
+        state.selecting = state.dragged = false;
+        return;
+    }
+    if (event.key == TB_KEY_MOUSE_LEFT && !(event.mod & TB_MOD_MOTION)) {
+        state.anchor = state.focus = {row, event.x};
+        state.selecting = row >= 0 && row < end;
+        state.dragged = false;
+        state.dirty = true;
+        return;
+    }
+    if (!state.selecting || (event.key != TB_KEY_MOUSE_LEFT && event.key != TB_KEY_MOUSE_RELEASE)) return;
+    state.focus = {std::clamp(row, 0, end - 1), event.x};
+    state.dragged |= state.anchor != state.focus;
+    state.dirty = true;
+    if (event.key != TB_KEY_MOUSE_RELEASE) return;
+    state.selecting = false;
+    if (state.dragged) {
+        std::string text;
+        const auto [first, last] = std::minmax(state.anchor, state.focus);
+        for (int i = first.first; i <= last.first; ++i) selectRow(state, i, &text);
+        if (!text.empty() && !microcodex::copyText(text)) addMessage(state, EntryKind::Error, "Copy failed");
+        return;
+    }
+    const auto hit = std::ranges::find_if(state.links, [&](const LinkArea& area) {
+        return event.y == area.row && event.x >= area.first && event.x < area.end;
+    });
+    if (hit != state.links.end() && !microcodex::openLink(*hit->target)) {
+        addMessage(state, EntryKind::Error, "Unsupported link or file unavailable");
+    }
 }
 
 // Applies one terminal event. Keys between the bracketed-paste markers are
 // collected into the pending paste instead of being handled as keys.
 void handleEvent(UiState& state, microcodex::CodexApi& api, TurnFuture& turn,
                  const microcodex::SlashCommandRegistry& commands, const tb_event& event) {
+    if (event.type == TB_EVENT_RESIZE || (event.type == TB_EVENT_KEY && !isScrollKey(event))) {
+        state.selecting = state.dragged = false;
+    }
     if (event.type == microcodex::terminal::paste_start_event) {
         state.paste.clear();
         state.pasting = true;
@@ -2122,6 +2364,8 @@ void handleEvent(UiState& state, microcodex::CodexApi& api, TurnFuture& turn,
         }
     } else if (state.pasting && event.type == TB_EVENT_KEY) {
         appendPastedKey(state, event);
+    } else if (event.type == TB_EVENT_MOUSE && !isScrollKey(event)) {
+        handleSelection(state, event);
     } else if (event.type == TB_EVENT_KEY || event.type == TB_EVENT_MOUSE) {
         handleKey(state, api, turn, commands, event);
     } else if (event.type == TB_EVENT_RESIZE) {
@@ -2147,17 +2391,18 @@ std::expected<void, std::string> configureTerminal() {
 
 namespace microcodex {
 
-std::expected<void, std::string> runInteractive(CodexApiConfig config, const SlashCommandRegistry& commands) {
+std::expected<void, std::string> runInteractive(CodexApiConfig config, const SlashCommandRegistry& commands,
+                                               std::string_view executable, const ResumeConfig& resume) {
     PendingEvents pending;
     CodexEventEmitter emitter([&pending](const CodexEvent& event) { pending.push(event); });
     UiState state;
     state.active_model = config.model;
     state.active_effort = config.reasoning_effort;
-    CodexApi api(std::move(config), emitter);
-    connectAgentTool(api);
+    auto api = std::make_unique<CodexApi>(std::move(config), emitter);
+    connectAgentTool(*api);
     TurnFuture turn;
 
-    auto history = loadSavedHistory(state, api);
+    auto history = loadSavedHistory(state, *api);
     if (!history) return std::unexpected(history.error());
 
     const int initialized = tb_init();
@@ -2168,10 +2413,22 @@ std::expected<void, std::string> runInteractive(CodexApiConfig config, const Sla
     auto configured = configureTerminal();
     if (!configured) return configured;
 
+    RexSession rex(executable);
+    state.rex = std::getenv("REX_BLOCK") != nullptr;
+    state.starting = state.rex && state.transcript.empty() && !std::getenv("MICROCODEX_NO_ANIMATION");
+    state.launched = std::chrono::steady_clock::now();
     std::string terminal_error;
     while (!state.quitting) {
         applyPendingEvents(state, pending);
-        collectFinishedTurn(state, pending, turn, api);
+        collectFinishedTurn(state, pending, turn, *api);
+        if (state.queued) {
+            const auto count = api->pendingSteering();
+            if (count != state.queued) {
+                state.queued = count;
+                state.dirty = true;
+            }
+        }
+        if (state.rex && state.dirty) rex.update(state.activity, state.topic, api->conversationId());
 
         if (state.dirty) {
             const int rendered = render(state, commands, turn.valid());
@@ -2182,9 +2439,45 @@ std::expected<void, std::string> runInteractive(CodexApiConfig config, const Sla
         }
 
         tb_event event{};
-        const int polled = tb_peek_event(&event, turn.valid() ? animation_frame_milliseconds : idle_poll_milliseconds);
+        const int polled = tb_peek_event(&event, turn.valid() || state.starting ? animation_frame_milliseconds : idle_poll_milliseconds);
         if (polled == TB_OK) {
-            handleEvent(state, api, turn, commands, event);
+            if (event.type == TB_EVENT_KEY) state.starting = false;
+            handleEvent(state, *api, turn, commands, event);
+            if (state.resume_id) {
+                auto id = std::move(*state.resume_id);
+                state.resume_id.reset();
+                std::error_code error;
+                const auto previous = std::filesystem::current_path(error);
+                if (error) {
+                    addMessage(state, EntryKind::Error, error.message());
+                    continue;
+                }
+                auto next = resume(std::move(id));
+                if (next) {
+                    UiState restored;
+                    restored.rex = state.rex;
+                    restored.active_model = next->model;
+                    restored.active_effort = next->reasoning_effort;
+                    auto candidate = std::make_unique<CodexApi>(std::move(*next), emitter);
+                    auto loaded = loadSavedHistory(restored, *candidate);
+                    if (loaded && !restored.transcript.empty()) {
+                        api = std::move(candidate);
+                        connectAgentTool(*api);
+                        state = std::move(restored);
+                        continue;
+                    }
+                    addMessage(state, EntryKind::Error, loaded ? "No saved messages in this conversation" : loaded.error());
+                } else {
+                    addMessage(state, EntryKind::Error, next.error());
+                }
+                std::filesystem::current_path(previous, error);
+                if (error) {
+                    terminal_error = "Cannot restore working directory: " + error.message();
+                    break;
+                }
+            }
+        } else if (polled == TB_ERR_NO_EVENT && state.starting) {
+            state.dirty = true;
         } else if (polled == TB_ERR_NO_EVENT && turn.valid()) {
             // Only the status row changes between API updates. Redrawing
             // that row avoids re-wrapping and reallocating the transcript
@@ -2202,7 +2495,7 @@ std::expected<void, std::string> runInteractive(CodexApiConfig config, const Sla
 
     // Shut down before joining: a newly launched worker may not yet have
     // installed its stop source when the user quits.
-    api.shutdown();
+    api->shutdown();
     if (turn.valid()) turn.wait();
     if (!terminal_error.empty()) {
         return std::unexpected(std::move(terminal_error));
